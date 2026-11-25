@@ -1282,6 +1282,35 @@ void register_ps2_runtime_expansion_tests()
                      "VU0 cache should rebuild after a direct MicroMem write");
         });
 
+        tc.Run("VU0 microprogram runs past 4096 cycles to its E bit", [](TestCase &t)
+        {
+            // This Is Football's VIF0 MSCAL 0x100 program (a 5x5 grid with an RSQRT per neighbour)
+            // takes about 7800 cycles on average; the old fixed 4096-cycle budget cut it off after 16 of 25 nodes.
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+
+            uint8_t *const code = runtime.memory().getVU0Code();
+            std::memset(code, 0, PS2_VU0_CODE_SIZE);
+            constexpr uint32_t kVuLowerNop = 0x8000033Cu;
+            constexpr uint32_t kVuUpperNop = 0x000002FFu;
+            constexpr uint32_t kVuUpperEndNop = 0x400002FFu;
+            // IBNE vi1, vi2, -3 (back to 0x00): opcode 0x29, it = vi1, is = vi2. The NOP before it
+            // keeps the branch from seeing vi1 before the IADDIU (the VU's integer branch hazard).
+            const uint32_t ibne = (0x29u << 25) | (1u << 16) | (2u << 11) | (0x7FDu);
+            writeVuInstructionPair(code, 0x00u, makeVuIaddiu(1u, 1u, 1), kVuUpperNop);
+            writeVuInstructionPair(code, 0x08u, kVuLowerNop, kVuUpperNop);
+            writeVuInstructionPair(code, 0x10u, ibne, kVuUpperNop);
+            writeVuInstructionPair(code, 0x18u, kVuLowerNop, kVuUpperNop); // delay slot
+            writeVuInstructionPair(code, 0x20u, kVuLowerNop, kVuUpperEndNop);
+            writeVuInstructionPair(code, 0x28u, kVuLowerNop, kVuUpperNop);
+
+            R5900Context ctx{};
+            ctx.vi[2] = 3000; // at least 4 cycles per pass: about 12000 cycles in all
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
+            t.Equals(static_cast<uint32_t>(ctx.vi[1]), 3000u, "the loop should run to the end");
+        });
+
         tc.Run("VU0 FBRST TE gates a T-bit microprogram stop", [](TestCase &t)
         {
             PS2Runtime runtime;

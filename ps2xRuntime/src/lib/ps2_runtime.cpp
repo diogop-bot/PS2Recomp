@@ -109,6 +109,21 @@ namespace
         return budget;
     }
 
+    // The same for one VU0 microprogram (VCALLMS/VCALLMSR or VIF0 MSCAL). It used to be 4096, which
+    // cut off This Is Football's match program at 0x800 (a 5x5 grid simulation with an RSQRT per
+    // neighbour, about 7800 cycles on average) after 16 of its 25 nodes. PS2X_VU0_BUDGET=<cycles> overrides
+    // the default.
+    uint32_t vu0CycleBudget()
+    {
+        static const uint32_t budget = []
+        {
+            const char *env = std::getenv("PS2X_VU0_BUDGET");
+            const unsigned long v = env ? std::strtoul(env, nullptr, 0) : 0ul;
+            return v ? static_cast<uint32_t>(v) : 1048576u;
+        }();
+        return budget;
+    }
+
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -1579,7 +1594,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
-                  startPC, 0u, ctx->vu0_itop, 4096);
+                  startPC, 0u, ctx->vu0_itop, vu0CycleBudget());
     copyVu0StateToContext(m_vu0.state(), ctx);
 
     // PS2X_VU0_WATCH=<pc>,<byte address>: tally the 32-bit VU0 data word at that address after each

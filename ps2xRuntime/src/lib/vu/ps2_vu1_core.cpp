@@ -14,6 +14,8 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <ps2_log.h>
@@ -128,6 +130,105 @@ namespace
             std::fclose(f);
         }
         std::fprintf(stderr, "[vu1] XGKICK overflow dumped to %s (+.vumem)\n", path);
+    }
+
+    // PS2X_VU_CENSUS=<dir>: which micro programs a game runs, to plan ahead-of-time compilation.
+    // Per unit, the code image is hashed whenever its generation changes (MPG, EE writes); each
+    // distinct image is written once to <dir>/vu<unit>_<hash>.bin. Runs and cycles are counted per
+    // (unit, image, start pc), and the table goes to <dir>/vu_census.txt every 10 s (rewritten).
+    struct VuCensus
+    {
+        std::mutex mutex;
+        std::string dir;
+        struct Key
+        {
+            int unit;
+            uint64_t hash;
+            uint32_t pc;
+            bool operator<(const Key &o) const
+            {
+                return unit != o.unit ? unit < o.unit : hash != o.hash ? hash < o.hash : pc < o.pc;
+            }
+        };
+        struct Stat
+        {
+            uint64_t runs = 0, cycles = 0;
+        };
+        std::map<Key, Stat> stats;
+        std::map<std::pair<int, uint64_t>, uint64_t> imageSwitches; // times each image became current
+        uint64_t lastGeneration[2] = {~0ull, ~0ull};
+        uint64_t currentHash[2] = {0, 0};
+        std::chrono::steady_clock::time_point lastWrite = std::chrono::steady_clock::now();
+    };
+    VuCensus *vuCensus()
+    {
+        static VuCensus *census = []() -> VuCensus *
+        {
+            const char *dir = std::getenv("PS2X_VU_CENSUS");
+            if (!dir || !*dir)
+                return nullptr;
+            auto *c = new VuCensus();
+            c->dir = dir;
+            std::error_code ec;
+            std::filesystem::create_directories(c->dir, ec);
+            return c;
+        }();
+        return census;
+    }
+    uint64_t hashVuCode(const uint8_t *code, uint32_t size)
+    {
+        uint64_t h = 1469598103934665603ull; // FNV-1a
+        for (uint32_t i = 0; i < size; ++i)
+            h = (h ^ code[i]) * 1099511628211ull;
+        return h;
+    }
+    void censusRun(int unit, const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t startPc,
+                   uint64_t cycles)
+    {
+        VuCensus *c = vuCensus();
+        if (!c)
+            return;
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (generation != c->lastGeneration[unit])
+        {
+            c->lastGeneration[unit] = generation;
+            const uint64_t h = hashVuCode(code, codeSize);
+            if (h != c->currentHash[unit])
+            {
+                c->currentHash[unit] = h;
+                if (c->imageSwitches[{unit, h}]++ == 0)
+                {
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "/vu%d_%016llx.bin", unit, static_cast<unsigned long long>(h));
+                    if (FILE *f = std::fopen((c->dir + name).c_str(), "wb"))
+                    {
+                        std::fwrite(code, 1, codeSize, f);
+                        std::fclose(f);
+                    }
+                }
+            }
+        }
+        VuCensus::Stat &s = c->stats[{unit, c->currentHash[unit], startPc}];
+        ++s.runs;
+        s.cycles += cycles;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - c->lastWrite < std::chrono::seconds(10))
+            return;
+        c->lastWrite = now;
+        if (FILE *f = std::fopen((c->dir + "/vu_census.txt").c_str(), "w"))
+        {
+            std::fprintf(f, "# unit image start_pc runs cycles%c", 10);
+            for (const auto &kv : c->stats)
+                std::fprintf(f, "vu%d %016llx 0x%04X %llu %llu%c", kv.first.unit,
+                             static_cast<unsigned long long>(kv.first.hash), kv.first.pc,
+                             static_cast<unsigned long long>(kv.second.runs),
+                             static_cast<unsigned long long>(kv.second.cycles), 10);
+            std::fprintf(f, "# image switches%c", 10);
+            for (const auto &kv : c->imageSwitches)
+                std::fprintf(f, "vu%d %016llx %llu%c", kv.first.first, static_cast<unsigned long long>(kv.first.second),
+                             static_cast<unsigned long long>(kv.second), 10);
+            std::fclose(f);
+        }
     }
 }
 
@@ -2134,8 +2235,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         static std::atomic<uint32_t> s_budgetHits{0};
         const uint32_t n = s_budgetHits.fetch_add(1, std::memory_order_relaxed) + 1u;
         if (n <= 10u || (n & (n - 1u)) == 0u)
-            std::fprintf(stderr, "[vu1] program stopped by the %u-cycle budget at pc 0x%X (%u times so far)\n",
-                         maxCycles, m_state.pc, n);
+            std::fprintf(stderr, "[%s] program started at 0x%X stopped by the %u-cycle budget at pc 0x%X (%u times so far)\n",
+                         m_unit == Unit::VU1 ? "vu1" : "vu0", runStartPc, maxCycles, m_state.pc, n);
     }
     // PS2X_VU1_LONG_RUNS=1: describe programs that ran more than 100000 cycles (first 40).
     static const bool logLongRuns = std::getenv("PS2X_VU1_LONG_RUNS") != nullptr;
@@ -2155,11 +2256,29 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
     // PS2X_VU1_BUDGET_DUMP=<file>: at the first budget stop write VU1 code (<file>.vucode) and data
     // (<file>.vumem).
-    if (m_unit == Unit::VU1 && m_cycle >= budgetEnd)
+    // PS2X_VU0_BUDGET_DUMP=<file> does the same for VU0 (plus <file>.regs with the VI registers).
+    if (!programEnded && m_cycle >= budgetEnd)
     {
-        static std::atomic<bool> dumped{false};
-        const char *dumpPath = std::getenv("PS2X_VU1_BUDGET_DUMP");
-        if (dumpPath && *dumpPath && !dumped.exchange(true))
+        static std::atomic<bool> dumped[2]{{false}, {false}};
+        const bool isVu1 = m_unit == Unit::VU1;
+        const char *dumpPath = std::getenv(isVu1 ? "PS2X_VU1_BUDGET_DUMP" : "PS2X_VU0_BUDGET_DUMP");
+        if (!isVu1 && dumpPath && *dumpPath && !dumped[0].load())
+        {
+            if (FILE *f = std::fopen((std::string(dumpPath) + ".regs").c_str(), "w"))
+            {
+                std::fprintf(f, "start=0x%X stop=0x%X%c", runStartPc, m_state.pc, 10);
+                for (int r = 0; r < 16; ++r)
+                    std::fprintf(f, "vi%02d 0x%X%c", r, static_cast<unsigned>(m_state.vi[r]) & 0xFFFFu, 10);
+                for (int r = 0; r < 32; ++r)
+                {
+                    uint32_t w[4];
+                    std::memcpy(w, m_state.vf[r], sizeof(w));
+                    std::fprintf(f, "vf%02d %08X %08X %08X %08X%c", r, w[0], w[1], w[2], w[3], 10);
+                }
+                std::fclose(f);
+            }
+        }
+        if (dumpPath && *dumpPath && !dumped[isVu1 ? 1 : 0].exchange(true))
         {
             const std::string base(dumpPath);
             if (FILE *f = std::fopen((base + ".vucode").c_str(), "wb"))
@@ -2172,9 +2291,17 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 std::fwrite(vuData, 1, dataSize, f);
                 std::fclose(f);
             }
-            std::fprintf(stderr, "[vu1] budget stop: VU1 memory dumped to %s.vucode/.vumem (start 0x%X, now 0x%X)%c",
-                         dumpPath, runStartPc, m_state.pc, 10);
+            std::fprintf(stderr, "[%s] budget stop: memory dumped to %s.vucode/.vumem (start 0x%X, now 0x%X)%c",
+                         isVu1 ? "vu1" : "vu0", dumpPath, runStartPc, m_state.pc, 10);
         }
+    }
+    if (memory && vuCensus())
+    {
+        const bool vu1 = m_unit == Unit::VU1;
+        if (vuCode == (vu1 ? memory->getVU1Code() : memory->getVU0Code()))
+            censusRun(vu1 ? 1 : 0, vuCode, codeSize,
+                      vu1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration(), runStartPc,
+                      m_cycle - runStartCycle);
     }
     m_state.cycles = m_cycle;
     _mm_setcsr(savedCsr);

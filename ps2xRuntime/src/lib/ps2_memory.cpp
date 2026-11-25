@@ -25,6 +25,17 @@
 
 namespace
 {
+    // GIF/VIF registers and FIFOs: an EE access waits for the GS worker first. The address is kept
+    // for PS2X_GS_WORKER_WAIT_LOG.
+    thread_local uint32_t s_lastGsWorkerRegister = 0u;
+    inline bool gsWorkerRegister(uint32_t address)
+    {
+        const bool owned = address >= 0x10003000u && address < 0x10007000u;
+        if (owned)
+            s_lastGsWorkerRegister = address;
+        return owned;
+    }
+
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
@@ -1028,7 +1039,7 @@ uint64_t PS2Memory::read64(uint32_t address)
     // to avoid any side-effects from read32 handlers.
     if (isIoRegister(address))
     {
-        if (address >= 0x10003000u && address < 0x10007000u)
+        if (gsWorkerRegister(address))
             syncGsWorker("gif/vif registers");
         uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
         uint32_t hi = m_ioRegisters.count(address + 4) ? m_ioRegisters[address + 4] : 0u;
@@ -1414,7 +1425,7 @@ namespace
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
-    if (address >= 0x10003000u && address < 0x10007000u)
+    if (gsWorkerRegister(address))
         syncGsWorker("gif/vif registers");
 
     // IPU: hands queued output to a running fromIPU (ch3) transfer and completes ch3 once its QWC is
@@ -2261,6 +2272,17 @@ void PS2Memory::syncGsWorker(const char *reason) const
     const auto start = std::chrono::steady_clock::now();
     w->idleCv.wait(lock, [w]() { return w->queue.empty() && !w->busy; });
     const auto now = std::chrono::steady_clock::now();
+    // PS2X_GS_WORKER_WAIT_LOG=1: the first 40 waits of 2 ms or more, with the register access
+    // behind a "gif/vif registers" wait.
+    static const bool logWaits = std::getenv("PS2X_GS_WORKER_WAIT_LOG") != nullptr;
+    if (logWaits && now - start >= std::chrono::milliseconds(2))
+    {
+        static int logged = 0;
+        if (logged++ < 40)
+            std::cerr << "[gs_worker] waited " << std::chrono::duration_cast<std::chrono::microseconds>(now - start).count()
+                      << " us: " << reason << " (last register 0x" << std::hex << s_lastGsWorkerRegister << std::dec
+                      << ")" << std::endl;
+    }
     for (GsWorker::WaitStat &stat : w->waits)
     {
         if (stat.reason == reason || stat.reason == nullptr)
@@ -2989,7 +3011,7 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
-    if (address >= 0x10003000u && address < 0x10007000u)
+    if (gsWorkerRegister(address))
         syncGsWorker("gif/vif registers");
     if (address >= 0x10003800u && address < 0x10003A00u)
     {

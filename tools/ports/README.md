@@ -90,6 +90,10 @@ All off by default; the runtime reads them once at start. Pair them with `vu1/vu
 | `PS2X_VU1_LONG_RUNS=1`, `PS2X_VU1_RUN_PC=<pc>` | One line per run longer than 100k cycles (or starting at that pc): start/end pc, cycles, TOP and the four words at TOP. |
 | `PS2X_VU1_BUDGET=<cycles>` | Cycles one MSCAL/MSCNT may run before the rest of the program is dropped (default 16777216; it was 65536 before 2026-11-24, too short for This Is Football's match). |
 | `PS2X_VU1_BUDGET_DUMP=<file>` | Code and data at the first run cut off by the cycle budget (a program that never reaches its E bit). |
+| `PS2X_VU0_BUDGET=<cycles>` | The same limit for one VU0 microprogram (VCALLMS/VCALLMSR or VIF0 MSCAL); default 1048576. It was a fixed 4096 before 2026-11-25, which cut off This Is Football's match program at 0x800 (about 7800 cycles on average). Budget stops are logged as `[vu0] program started at ... stopped by the ...-cycle budget at pc ...`. |
+| `PS2X_VU_CENSUS=<dir>` | Which micro programs run, to plan AOT: each distinct VU0/VU1 code image (hashed when its generation changes) is saved once as `<dir>/vu<unit>_<hash>.bin`, and `<dir>/vu_census.txt` (rewritten every 10 s) lists runs and cycles per (unit, image, start pc) and how often each image became current. |
+| `PS2X_GS_WORKER_WAIT_LOG=1` | With the GS worker on: the first 40 EE waits of 2 ms or more, with the reason and the last GIF/VIF1 register accessed (This Is Football's long wait is the game polling `VIF1_STAT` before each VIF1 send). |
+| `PS2X_VU0_BUDGET_DUMP=<file>` | At the first VU0 run cut off by its budget: `<file>.vucode`, `<file>.vumem` and `<file>.regs` (start and stop pc, VI, VF). |
 | `PS2X_XGKICK_DUMP=<file>` | First XGKICK with no EOP within 64 KB: every GIFtag walked, VI registers at the kick, code and data. Such packets are dropped and logged as `[vu1] XGKICK from ... packet dropped`. |
 | `PS2X_VU1_STORE_WATCH=<byte addr>` | VU1 stores to that quadword (pc, value, VI registers); also EE writes into VU1 data below 0x50. |
 | `PS2X_VIF1_WATCH=<qw addr>` | VIF1 UNPACKs whose destination covers that VU1 quadword. |
