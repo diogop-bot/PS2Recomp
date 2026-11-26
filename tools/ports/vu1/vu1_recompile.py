@@ -2,6 +2,7 @@
 
 usage: python -I vu1_recompile.py [<vu1_microcode.bin> <out.cpp>] [--port ps2port.json]
                                   [--header ps2x_vu1_gen.h] [--namespace ps2x::vu1gen]
+                                  [--unit vu1|vu0] [--image-namespace NAME]
 
 Without the two paths, they come from the "vu1" section of the port's ps2port.json
 ("microcode" and "program"; see ../README.md). The image is the 16 KB VU1 micro memory as the
@@ -11,6 +12,11 @@ The generated code follows PS2Recomp's VU1Interpreter (the reference): the same 
 cycle model (per-lane stall scoreboard; Q, flag and XGKICK timing), the same intra-pair rules
 (both halves read old values, the upper write wins) and the branch "old VI" quirk. Instructions
 the model does not cover stop the generator instead of being guessed at.
+
+--unit vu0 compiles a VU0 micro program (4 KB micro memory and data memory, no XGKICK) for the
+same model: pc and branch targets wrap at 4 KB, and the output defines its own 4 KB dataAddr().
+--image-namespace puts the program in a namespace of its own inside the model's, so one exe can link
+several images (dispatched by the port, for example by a hash of micro memory) that share Ctx.
 """
 import argparse
 import os
@@ -20,6 +26,13 @@ import sys
 
 LANE = {0: 8, 1: 4, 2: 2, 3: 1}  # component -> VU field bit (x = 8)
 FMAC_LAT = 4
+# Micro memory address mask (VU1 16 KB, VU0 4 KB) and the unit; set by --unit.
+CODE_MASK = 0x3FFF
+UNIT = 'vu1'
+# Pairs with a D or T bit (upper bits 28/27): pair index -> 1 (D) | 2 (T). With FBRST.DE/TE set
+# (Ctx::haltEnable) the interpreter stops right after such a pair (no delay slot, even with the E
+# bit) and reports the stop in VPU_STAT; the generated code does the same. Filled in main().
+DT_PAIRS = {}
 
 
 def blend_imm(dest):
@@ -313,6 +326,8 @@ def lower_usage(lo):
         u.pipeline, u.latency = 'ialu', 1
         u.write_vi(vit)
     elif sp == 0x6C:
+        if UNIT == 'vu0':
+            raise SystemExit('XGKICK %08x in a VU0 program (reserved on VU0)' % lo)
         u.pipeline, u.latency = 'xgkick', 2
         u.read_vi(vis)
     else:
@@ -372,20 +387,20 @@ def lower_code(lo, pc):
     elif hi == 0x1C:
         set_vi(vit, 'clipNow(c, cycle) & 0x0FFFu')
     elif hi in (0x20, 0x21):
-        target = (pc + 8 + imm * 8) & 0x3FFF
+        target = (pc + 8 + imm * 8) & CODE_MASK
         if hi == 0x21:
             set_vi(vit, str((pc + 16) // 8))
         branch = ('always', None, target)
     elif hi in (0x24, 0x25):
         # JR/JALR read the live VI (PCSX2 microVU and interpreter): the "old VI" branch quirk is
         # for the conditional branches only.
-        lines.append('const uint32_t jt = (static_cast<uint32_t>(static_cast<uint16_t>(%s)) * 8u) & 0x3FFFu;'
-                     % ('vi[%d]' % vis if vis else '0'))
+        lines.append('const uint32_t jt = (static_cast<uint32_t>(static_cast<uint16_t>(%s)) * 8u) & 0x%Xu;'
+                     % ('vi[%d]' % vis if vis else '0', CODE_MASK))
         if hi == 0x25:
             set_vi(vit, str((pc + 16) // 8))
         branch = ('jump', None, None)
     elif hi in (0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F):
-        target = (pc + 8 + imm * 8) & 0x3FFF
+        target = (pc + 8 + imm * 8) & CODE_MASK
         s, t = 'static_cast<int16_t>(rb(%d))' % vis, 'static_cast<int16_t>(rb(%d))' % vit
         cond = {0x28: '%s == %s' % (s, t), 0x29: '%s != %s' % (s, t), 0x2C: '%s < 0' % s, 0x2D: '%s > 0' % s,
                 0x2E: '%s <= 0' % s, 0x2F: '%s >= 0' % s}[hi]
@@ -507,7 +522,8 @@ def mac_elision(pairs):
         _, _, udest, uflags = upper_code(up)
         pushes.append(bool(uflags and udest))
         reads = not ibit and not is_lower_nop(lo) and ((lo >> 25) & 0x7F) in MAC_READS
-        stops.append(reads or (not ibit and is_branch(lo)) or bool((up >> 30) & 1))
+        # A D/T bit may end the program there (Ctx::haltEnable), so its MAC must be the final one.
+        stops.append(reads or (not ibit and is_branch(lo)) or bool((up >> 30) & 1) or bool((up >> 27) & 3))
     for k in range(n):
         if not pushes[k] or stops[k] or (k > 0 and stops[k - 1]):
             continue
@@ -729,18 +745,20 @@ def build_run(info, t, end, leaders):
     seq, k = [], t
     while True:
         _, branch, ebit, _ = info[k]
+        if DT_PAIRS and k in DT_PAIRS:
+            return None  # a D/T bit may stop the program here
         seq.append(k)
         if branch or ebit:
             _, slot_branch, slot_ebit, _ = info[k + 1]
-            if slot_branch or slot_ebit:
+            if slot_branch or slot_ebit or (branch and ebit):
                 return None
             seq.append(k + 1)
             if ebit:
-                exits = [('exit', (8 * k + 16) & 0x3FFF)]
+                exits = [('exit', (8 * k + 16) & CODE_MASK)]
             elif branch[0] == 'always':
                 exits = [('go', branch[2])]
             elif branch[0] == 'cond':
-                exits = [('cond', branch[2]), ('go', (8 * k + 16) & 0x3FFF)]
+                exits = [('cond', branch[2]), ('go', (8 * k + 16) & CODE_MASK)]
             else:
                 exits = [('jump', None)]
             break
@@ -910,7 +928,13 @@ def main():
     ap.add_argument('--port', default=None, help='ps2port.json (when the paths are not given)')
     ap.add_argument('--header', default='ps2x_vu1_gen.h', help='the model header the output includes')
     ap.add_argument('--namespace', default='ps2x::vu1gen', help="the model header's namespace")
+    ap.add_argument('--unit', choices=('vu1', 'vu0'), default='vu1', help='the VU the program runs on')
+    ap.add_argument('--image-namespace', default=None,
+                    help="a namespace for this image inside the model's (several images in one exe)")
     args = ap.parse_args()
+    global CODE_MASK, UNIT
+    UNIT = args.unit
+    CODE_MASK = 0xFFF if UNIT == 'vu0' else 0x3FFF
     if len(args.paths) == 2:
         src, dst = args.paths
     elif not args.paths:
@@ -924,8 +948,14 @@ def main():
     else:
         ap.error('give both <vu1_microcode.bin> and <out.cpp>, or neither')
     code = open(src, 'rb').read()
+    if len(code) > CODE_MASK + 1:
+        sys.exit('%s: %d bytes is larger than %s micro memory' % (src, len(code), UNIT.upper()))
     n = len(code) // 8
     pairs = [struct.unpack_from('<II', code, 8 * k) for k in range(n)]
+    for k, (lo, up) in enumerate(pairs):
+        bits = (1 if (up >> 28) & 1 else 0) | (2 if (up >> 27) & 1 else 0)
+        if bits:
+            DT_PAIRS[k] = bits
     lane_groups(pairs)
     mac_elision(pairs)
     regions = partition(pairs, n)
@@ -946,7 +976,19 @@ def main():
 
     out = ['// Generated by vu1_recompile.py from %s. Do not edit.' % os.path.basename(src),
            '// Derived from game code: not tracked in git.',
-           '#include "%s"' % args.header, '', '#include <cmath>', '', 'namespace %s' % args.namespace, '{']
+           '#include "%s"' % args.header, '', '#include <cmath>', '',
+           'namespace %s' % (args.namespace + ('::' + args.image_namespace if args.image_namespace else '')), '{']
+    if UNIT == 'vu0':
+        out += ['// VU0 data memory is 4 KB: this hides the 16 KB dataAddr() of the model.',
+                'PS2X_VU1_INLINE uint32_t dataAddr(int32_t qwordIndex)',
+                '{',
+                '    return (static_cast<uint32_t>(qwordIndex) * 16u) & 0xFFFu;',
+                '}', '']
+    if args.image_namespace:
+        # The model header declares these for its own namespace only; without the declarations the
+        # const definitions below would have internal linkage.
+        out += ['extern const uint8_t kProgram[];', 'extern const uint32_t kProgramSize;',
+                'bool run(Ctx &c, uint32_t startPc);', '']
     out.append('const uint32_t kProgramSize = %d;' % len(code))
     out.append('const uint8_t kProgram[] = {')
     for i in range(0, len(code), 32):
@@ -997,14 +1039,28 @@ def main():
                 body.append(('if (%s) goto F_%04X;' % (check, pc)) if check else 'goto F_%04X;' % pc)
             body.append('{')
             body += ['    ' + line for line in pbody]
+            if k in DT_PAIRS:
+                if branch:
+                    raise SystemExit('D/T bit on a branch at 0x%04x (stops after the delay slot; not modelled)' % pc)
+                body.append('    if ((c.haltEnable & %du) != 0u) // D/T bit: stop after this pair' % DT_PAIRS[k])
+                body.append('    {')
+                body.append('        c.stopped = c.haltEnable & %du;' % DT_PAIRS[k])
+                body.append('        c.pc = 0x%04Xu;' % ((pc + 8) & CODE_MASK))
+                body.append('        next = kExit;')
+                body.append('        goto leave;')
+                body.append('    }')
             if branch or ebit:
                 if k + 1 >= n:
                     raise SystemExit('branch or E-bit in the last pair')
                 slot_body, slot_branch, slot_ebit, _ = info[k + 1]
+                if branch and (k + 1) in DT_PAIRS:
+                    # The interpreter stops after the slot with pc at the branch target; not modelled.
+                    # (After an E bit alone the slot's D/T bit is ignored, as here.)
+                    raise SystemExit('D/T bit in the delay slot of the branch at 0x%04x' % pc)
                 if slot_ebit or (slot_branch and not branch):
                     raise SystemExit('branch or E-bit in a delay slot at 0x%04x' % (pc + 8))
-                if branch and ebit:
-                    raise SystemExit('branch with an E-bit at 0x%04x' % pc)
+                if branch and ebit and slot_branch:
+                    raise SystemExit('branch with an E-bit and a branch in its delay slot at 0x%04x' % pc)
                 for bb in (branch, slot_branch):
                     if bb and bb[2] is not None and bb[2] >= 8 * n:
                         raise SystemExit('branch near 0x%04x leaves the program (0x%04x)' % (pc, bb[2]))
@@ -1029,20 +1085,31 @@ def main():
                         body.append('    ' + go(branch[2]))
                     else:
                         body.append('    if (tk) ' + go(branch[2]))
-                        body.append('    ' + go((pc + 16) & 0x3FFF))
+                        body.append('    ' + go((pc + 16) & CODE_MASK))
                     body.append('}')
                     continue
                 body.append('    {   // delay slot 0x%04X' % (pc + 8))
                 body += ['        ' + line for line in slot_body]
                 body.append('    }')
-                if ebit:
-                    body.append('    c.pc = 0x%04Xu;' % ((pc + 16) & 0x3FFF))
+                if ebit and branch:
+                    # A branch with the E bit (This Is Football's VU1 `JR vi01 [E]` dispatcher): as in
+                    # the interpreter, the delay slot runs, the branch resolves and the program ends
+                    # there, so MSCNT continues at the branch target (or after the slot when not taken).
+                    if branch[0] == 'always':
+                        body.append('    c.pc = 0x%04Xu;' % branch[2])
+                    elif branch[0] == 'cond':
+                        body.append('    c.pc = tk ? 0x%04Xu : 0x%04Xu;' % (branch[2], (pc + 16) & CODE_MASK))
+                    else:
+                        body.append('    c.pc = jt;')
+                    body.append('    { next = kExit; goto leave; }')
+                elif ebit:
+                    body.append('    c.pc = 0x%04Xu;' % ((pc + 16) & CODE_MASK))
                     body.append('    { next = kExit; goto leave; }')
                 elif branch[0] == 'always':
                     body.append('    ' + go(branch[2]))
                 elif branch[0] == 'cond':
                     body.append('    if (tk) ' + go(branch[2]))
-                    body.append('    ' + go((pc + 16) & 0x3FFF))
+                    body.append('    ' + go((pc + 16) & CODE_MASK))
                 else:
                     body.append('    { next = jt; goto leave; }')
             body.append('}')
@@ -1116,6 +1183,7 @@ def main():
             '    c.macCount = 0u;',
             '    c.clipCount = 0u;',
             '    c.workingClip = c.clip;',
+            ] + (['    c.stopped = 0u;'] if DT_PAIRS else []) + [
             '    uint32_t pc = startPc;',
             '    while (pc != kExit)',
             '    {',

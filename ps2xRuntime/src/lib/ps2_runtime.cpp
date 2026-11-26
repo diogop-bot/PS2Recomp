@@ -16,6 +16,7 @@
 #include "runtime/ps2_host_hooks.h"
 #include "runtime/ps2_vif0_mscal.h"
 #include "runtime/ps2_gs_readback.h"
+#include "runtime/ps2_vu0_hook.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -113,6 +114,10 @@ namespace
     // cut off This Is Football's match program at 0x800 (a 5x5 grid simulation with an RSQRT per
     // neighbour, about 7800 cycles on average) after 16 of its 25 nodes. PS2X_VU0_BUDGET=<cycles> overrides
     // the default.
+    // runtime/ps2_vu0_hook.h: a port's own VU0 program runner (none by default).
+    Vu0RunHook s_vu0RunHook = nullptr;
+    Vu0AfterInterpreterHook s_vu0AfterInterpreterHook = nullptr;
+
     uint32_t vu0CycleBudget()
     {
         static const uint32_t budget = []
@@ -1515,6 +1520,12 @@ void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
                        exception == EXCEPTION_TLB_REFILL);
 }
 
+void setVu0ProgramHooks(Vu0RunHook run, Vu0AfterInterpreterHook afterInterpreter)
+{
+    s_vu0RunHook = run;
+    s_vu0AfterInterpreterHook = afterInterpreter;
+}
+
 void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
 {
     (void)rdram;
@@ -1528,6 +1539,9 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         seedVu0IdleSuccess(ctx);
         return;
     }
+
+    if (s_vu0RunHook && s_vu0RunHook(ctx, vu0Code, vu0Data, m_memory.getVU0CodeGeneration(), startPC))
+        return;
 
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
@@ -1596,6 +1610,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, vu0CycleBudget());
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (s_vu0AfterInterpreterHook)
+        s_vu0AfterInterpreterHook(ctx, vu0Data, startPC);
 
     // PS2X_VU0_WATCH=<pc>,<byte address>: tally the 32-bit VU0 data word at that address after each
     // VCALLMS to that pc (a result the EE reads back), printed every 2000 calls.

@@ -67,6 +67,11 @@ namespace ps2x::vu1gen
 
         void (*kick)(void *user, const uint8_t *packet, uint32_t size);
         void *kickUser;
+
+        // D/T bits (only read by programs that have them): haltEnable 1 = FBRST.DE, 2 = FBRST.TE;
+        // stopped says which bit stopped the last run (0: it ended at an E bit or a jump out).
+        uint32_t haltEnable;
+        uint32_t stopped;
     };
 
     // Runs the program from startPc (a byte address in micro memory). Returns false, without

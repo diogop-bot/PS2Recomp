@@ -5,6 +5,7 @@
 #include "ps2recomp/types.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_vu0_hook.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
 #include "runtime/gs/gs_frontend.h"
@@ -1309,6 +1310,59 @@ void register_ps2_runtime_expansion_tests()
             ctx.vi[2] = 3000; // at least 4 cycles per pass: about 12000 cycles in all
             runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
             t.Equals(static_cast<uint32_t>(ctx.vi[1]), 3000u, "the loop should run to the end");
+        });
+
+        tc.Run("VU0 program hooks: a run hook replaces the interpreter, the after hook sees its results", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+
+            uint8_t *const code = runtime.memory().getVU0Code();
+            std::memset(code, 0, PS2_VU0_CODE_SIZE);
+            constexpr uint32_t kVuLowerNop = 0x8000033Cu;
+            constexpr uint32_t kVuUpperEndNop = 0x400002FFu;
+            writeVuInstructionPair(code, 0x00u, makeVuIaddiu(1u, 0u, 7), kVuUpperEndNop);
+            writeVuInstructionPair(code, 0x08u, kVuLowerNop, 0x000002FFu);
+
+            static int runCalls = 0, afterCalls = 0;
+            static uint32_t seenPc = 0, seenVi1 = 0;
+            static bool handle = true;
+            runCalls = afterCalls = 0;
+            setVu0ProgramHooks(
+                [](R5900Context *c, const uint8_t *, uint8_t *, uint64_t, uint32_t pc) -> bool
+                {
+                    ++runCalls;
+                    seenPc = pc;
+                    if (handle)
+                        c->vi[1] = 42;
+                    return handle;
+                },
+                [](R5900Context *c, const uint8_t *, uint32_t) -> void
+                {
+                    ++afterCalls;
+                    seenVi1 = c->vi[1];
+                });
+
+            R5900Context ctx{};
+            handle = true;
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
+            t.Equals(static_cast<uint32_t>(ctx.vi[1]), 42u, "the run hook's result should stand");
+            t.Equals(runCalls, 1, "the run hook should be called once");
+            t.Equals(afterCalls, 0, "the after hook should not run when the run hook handled the call");
+
+            handle = false;
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
+            t.Equals(static_cast<uint32_t>(ctx.vi[1]), 7u, "the interpreter should run when the hook declines");
+            t.Equals(afterCalls, 1, "the after hook should run after the interpreter");
+            t.Equals(seenVi1, 7u, "the after hook should see the interpreter's results");
+            t.Equals(seenPc, 0u, "the hook should get the start pc");
+
+            setVu0ProgramHooks(nullptr, nullptr);
+            ctx.vi[1] = 0;
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
+            t.Equals(static_cast<uint32_t>(ctx.vi[1]), 7u, "with no hooks the interpreter runs");
+            t.Equals(runCalls, 2, "a removed hook should not be called");
         });
 
         tc.Run("VU0 FBRST TE gates a T-bit microprogram stop", [](TestCase &t)

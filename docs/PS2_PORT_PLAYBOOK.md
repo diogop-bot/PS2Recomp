@@ -293,6 +293,25 @@ interpreter fixes, with no change to the cycle model:
 Together they took team select from 4-5 to 7-8 fps. Changing `ps2_vu1.h` rebuilds every generated
 file (36 min for TIF). The next step is AOT for VU0 macro calls and for TIF's VU1 overlays.
 
+VU0 AOT (TIF, 2026-11-26): team select 8 -> 16 fps. Steps that carry over to any port:
+1. Run `PS2X_VU_CENSUS=<dir>` through the game: it saves every VU0/VU1 code image and lists the
+   entries and cycles per image. TIF had 9 VU0 images; 8 hold 98% of the cycles.
+2. Check what the EE reads back after a VU0 call: grep the generated code for `vu0_status`,
+   `vu0_mac_flags`, `vu0_clip_flags`. The model has no status register and no MAC O/U bits.
+3. `vu1_recompile.py --unit vu0 --image-namespace img_<hash>` per image; install
+   `setVu0ProgramHooks` (`runtime/ps2_vu0_hook.h`) and pick the image by `memcmp` when
+   `getVU0CodeGeneration()` changes.
+4. Keep a verify mode (compiled code on copies, then the interpreter, compare) and run it through
+   the scenes the census covered before making the compiled path the default. Verify runs slower,
+   so a run of the same length reaches fewer scenes: diff the (image, entry) lists of a verify and
+   a fast log. TIF: 10.3M runs, 0 mismatches, every entry the fast run hit. The first try fell
+   back on every call because TIF sets FBRST.DE: compile D/T stops rather than falling back on the
+   enable bits.
+5. Add the generated files with per-source include paths: a target-wide include change rebuilds
+   every generated file.
+Compiled VU0 calls cost 80-220 ns each, against ~165 ns per VU cycle interpreted. TIF's VU1 is
+still interpreted (68% of the EE thread in the line-up).
+
 ### The GS worker thread (fork: `PS2Memory::setGsWorker`)
 - On GIF/VIF1 DMA kicks, copy the data (chained transfers already were copied) and **complete the
   DMA at once, as before**; a worker thread unpacks VIF1, runs VU1 and feeds the GS, in order.

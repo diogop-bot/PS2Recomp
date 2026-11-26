@@ -53,7 +53,7 @@ Run Python with `-I` (isolated; the tools add their own folder to `sys.path`).
 | `guest_mem.py read\|readw\|write ADDR ...`, `guest_mem.py dump FILE` | Reads floats or words from, or writes floats to, the running game's EE RAM; `dump` saves all 32 MB (same layout as `eeMemory.bin` in a PCSX2 save state). RDRAM is found by matching bytes of the ELF's first executable segment at their guest address. |
 | `decompile.ps1 <out.c> 0xADDR ...` | Ghidra pseudocode of the functions holding those addresses, from the port's project, read-only (`ghidra/DecompileFunctions.java`). Needs `GHIDRA_INSTALL_DIR`. |
 | `vu1/vudis.py <microcode.bin> [start end] [--labels]` | VU0/VU1 disassembler (mnemonics, both halves of each pair, I/E/M/D/T bits, branch labels). Input: any 16 KB micro-memory image, such as `vu1MicroMem.bin` from a PCSX2 save state or the `.vucode` files the runtime's VU1 switches write. |
-| `vu1/vu1_recompile.py [<microcode.bin> <out.cpp>]` | Ahead-of-time recompiler for a VU1 microprogram (see below). |
+| `vu1/vu1_recompile.py [<microcode.bin> <out.cpp>] [--unit vu0] [--image-namespace NAME]` | Ahead-of-time recompiler for a VU1 (or VU0) microprogram (see below). |
 | `vu1/bench/build.ps1 -Old <old.cpp> [-New <new.cpp>]` | Differential test and benchmark of two generated VU1 programs (see below). |
 
 ## VU1 ahead-of-time recompilation
@@ -70,6 +70,25 @@ generated file is game-derived: keep it out of git. The port supplies the rest (
 - on MSCAL/MSCNT, when micro memory equals `kProgram`, load a `Ctx` from the VU1 state, call
   `run()`, and write the state back; otherwise use the interpreter. Keep a verify mode that runs
   both from the same state and compares everything.
+
+Several images and VU0 (This Is Football, 2026-11-26):
+- `--image-namespace img_<hash>` puts one image in `ps2x::vu1gen::img_<hash>`, so an exe can link
+  many images (they share `Ctx` and the helpers). The port picks one by comparing micro memory with
+  each `kProgram` when the code generation (`PS2Memory::getVU0/1CodeGeneration()`) changes.
+- `--unit vu0` compiles a VU0 program: pc and branch targets wrap at 4 KB, data addresses at 4 KB
+  (the output defines its own `dataAddr`), and XGKICK is refused. Hook it in with
+  `runtime/ps2_vu0_hook.h` (`setVu0ProgramHooks`): the run hook is called first for every VU0
+  program (VCALLMS, VCALLMSR, VIF0 MSCAL) and returns false to fall back to the interpreter; the
+  after hook sees the interpreter's results, for a verify mode. TIF's glue is `src/tif_vu0_fast.cpp`.
+- The model has no status register and no MAC O/U bits: check that the game's EE code reads neither
+  (`CFC2` of vi16/vi17) before trusting compiled VU0 calls.
+- D/T bits: a pair with one checks `Ctx::haltEnable` (1 = FBRST.DE, 2 = FBRST.TE) and stops after
+  itself, without a delay slot even on an E-bit pair, setting `Ctx::stopped`, as the interpreter
+  does; report it in VPU_STAT. TIF runs with DE set, and two of its VU0 images have a D bit; no
+  run is known to have taken that stop yet. A D/T bit in a branch's delay slot is refused (the
+  interpreter stops at the branch target; not modelled).
+- A branch with the E bit (`JR vi01 [E]`) ends after its delay slot with `Ctx::pc` at the branch
+  target, as in the interpreter, so MSCNT continues there.
 
 The bench (`vu1/bench`) links two generated programs into one exe, each in its own namespace
 (`/Dvu1gen=vu1old`, `/Dvu1gen=vu1new`), runs every captured input through both and compares
