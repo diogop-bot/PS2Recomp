@@ -16,6 +16,12 @@ namespace
 
     // Set by the first MPG at or above 0x1E00 (the match DLL's overlays): MSCAL/MSCNT logging starts then.
     std::atomic<bool> s_mpgLogArmed{false};
+    // PS2X_VIF1_MPG_LOG, read once (getenv per MSCAL/MSCNT took a lock and scanned the environment).
+    bool vif1MpgLog()
+    {
+        static const bool on = std::getenv("PS2X_VIF1_MPG_LOG") != nullptr;
+        return on;
+    }
 
     // Counts VIFcodes whose payload runs past the end of the data handed to the interpreter (the
     // payload is dropped). PS2X_VIF1_DROP_LOG=1 logs the first 40.
@@ -1198,7 +1204,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (std::getenv("PS2X_VIF1_MPG_LOG") && s_mpgLogArmed)
+            if (s_mpgLogArmed && vif1MpgLog())
             {
                 static std::atomic<int> n{0};
                 if (n.fetch_add(1) < 600)
@@ -1222,7 +1228,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (std::getenv("PS2X_VIF1_MPG_LOG") && s_mpgLogArmed)
+            if (s_mpgLogArmed && vif1MpgLog())
             {
                 static std::atomic<int> n{0};
                 if (n.fetch_add(1) < 600)

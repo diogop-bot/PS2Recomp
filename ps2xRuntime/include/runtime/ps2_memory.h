@@ -392,6 +392,10 @@ public:
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    // GIF_STAT's entry in m_ioRegisters once it exists (advanceEeTimers clears its FQC on every
+    // call; a map lookup each time cost ~5% of the EE thread). Element pointers survive rehashing;
+    // reset when the map is cleared.
+    uint32_t *m_gifStatReg = nullptr;
 
     // Registers
     GSRegisters gs_regs;

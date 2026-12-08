@@ -10,6 +10,13 @@ namespace ps2_syscalls
 {
     namespace
     {
+        // PS2X_AUDIO_TRACE, read once (getenv per RPC took the CRT environment lock).
+        bool audioTraceOn()
+        {
+            static const bool on = std::getenv("PS2X_AUDIO_TRACE") != nullptr;
+            return on;
+        }
+
         SifRpcDebugEvent makeRpcDebugEvent(const char *op, R5900Context *ctx, PS2Runtime *runtime)
         {
             SifRpcDebugEvent event{};
@@ -28,7 +35,7 @@ namespace ps2_syscalls
 
         void pushSifRpcDebugEvent(SifRpcDebugEvent event)
         {
-            if (std::getenv("PS2X_AUDIO_TRACE") && event.op &&
+            if (audioTraceOn() && event.op &&
                 (std::strcmp(event.op, "CallRpc") == 0 || std::strcmp(event.op, "BindRpc") == 0))
             {
                 static std::unordered_set<uint64_t> shown;
@@ -554,7 +561,7 @@ namespace ps2_syscalls
         }
 
         const uint32_t serverPtr = client->server;
-        if (sid == 0x12346u && std::getenv("PS2X_AUDIO_TRACE"))
+        if (sid == 0x12346u && audioTraceOn())
         {
             static std::unordered_map<uint32_t, unsigned> samples;
             unsigned &count = samples[rpcNum];
@@ -678,7 +685,7 @@ namespace ps2_syscalls
                 }
             }
 
-            if (sid == 0x12346u && std::getenv("PS2X_AUDIO_TRACE") &&
+            if (sid == 0x12346u && audioTraceOn() &&
                 (rpcNum == 0x8210u || rpcNum == 0x8280u || rpcNum == 0x8030u ||
                  rpcNum == 0x8060u || rpcNum == 0x8270u || rpcNum == 0x80b0u ||
                  rpcNum == 0x8000u))

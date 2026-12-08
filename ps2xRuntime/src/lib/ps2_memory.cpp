@@ -25,6 +25,14 @@
 
 namespace
 {
+    // PS2X_VU1_STORE_WATCH (EE stores into VU1 data below 0x50 are logged). Read once: getenv
+    // takes the CRT environment lock and scans the environment, far too slow per store.
+    bool vu1EeStoreWatch()
+    {
+        static const bool on = std::getenv("PS2X_VU1_STORE_WATCH") != nullptr;
+        return on;
+    }
+
     // GIF/VIF registers and FIFOs: an EE access waits for the GS worker first. The address is kept
     // for PS2X_GS_WORKER_WAIT_LOG.
     thread_local uint32_t s_lastGsWorkerRegister = 0u;
@@ -532,6 +540,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        m_gifStatReg = nullptr;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -590,9 +599,14 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    if (!m_gifStatReg)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            m_gifStatReg = &gifStatIt->second;
+    }
+    if (m_gifStatReg)
+        *m_gifStatReg &= ~kGifFqcMask;
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1102,7 +1116,7 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
         {
             (void)vuLimit;
             vuMem[vuOffset] = value;
-            if (vuMem == m_vu1Data && vuOffset < 0x50u && std::getenv("PS2X_VU1_STORE_WATCH"))
+            if (vuMem == m_vu1Data && vuOffset < 0x50u && vu1EeStoreWatch())
                 std::fprintf(stderr, "[ee:vu1data] write at 0x%X%c", vuOffset, 10);
             if (vuMem == m_vu0Data)
                 watchVu0DataWrite(vuOffset, vuMem);
@@ -1149,7 +1163,7 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
         if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint16_t), vuOffset, vuLimit))
         {
             storeScalar<uint16_t>(vuMem, vuOffset, vuLimit, value, "write16 vu", address);
-            if (vuMem == m_vu1Data && vuOffset < 0x50u && std::getenv("PS2X_VU1_STORE_WATCH"))
+            if (vuMem == m_vu1Data && vuOffset < 0x50u && vu1EeStoreWatch())
                 std::fprintf(stderr, "[ee:vu1data] write at 0x%X%c", vuOffset, 10);
             if (vuMem == m_vu0Data)
                 watchVu0DataWrite(vuOffset, vuMem);
@@ -1218,7 +1232,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint32_t), vuOffset, vuLimit))
         {
             storeScalar<uint32_t>(vuMem, vuOffset, vuLimit, value, "write32 vu", address);
-            if (vuMem == m_vu1Data && vuOffset < 0x50u && std::getenv("PS2X_VU1_STORE_WATCH"))
+            if (vuMem == m_vu1Data && vuOffset < 0x50u && vu1EeStoreWatch())
                 std::fprintf(stderr, "[ee:vu1data] write at 0x%X%c", vuOffset, 10);
             if (vuMem == m_vu0Data)
                 watchVu0DataWrite(vuOffset, vuMem);
@@ -1278,7 +1292,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         if (uint8_t *vuMem = mapVuMemory(physAddr, sizeof(uint64_t), vuOffset, vuLimit))
         {
             storeScalar<uint64_t>(vuMem, vuOffset, vuLimit, value, "write64 vu", address);
-            if (vuMem == m_vu1Data && vuOffset < 0x50u && std::getenv("PS2X_VU1_STORE_WATCH"))
+            if (vuMem == m_vu1Data && vuOffset < 0x50u && vu1EeStoreWatch())
                 std::fprintf(stderr, "[ee:vu1data] write at 0x%X%c", vuOffset, 10);
             if (vuMem == m_vu0Data)
                 watchVu0DataWrite(vuOffset, vuMem);
@@ -1340,7 +1354,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
         {
             inRange(vuOffset, sizeof(__m128i), vuLimit, "write128 vu", address);
             _mm_storeu_si128(reinterpret_cast<__m128i *>(vuMem + vuOffset), value);
-            if (vuMem == m_vu1Data && vuOffset < 0x50u && std::getenv("PS2X_VU1_STORE_WATCH"))
+            if (vuMem == m_vu1Data && vuOffset < 0x50u && vu1EeStoreWatch())
                 std::fprintf(stderr, "[ee:vu1data] write at 0x%X%c", vuOffset, 10);
             if (vuMem == m_vu0Data)
                 watchVu0DataWrite(vuOffset, vuMem);

@@ -136,6 +136,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
+        m_eventsQueued.store(false, std::memory_order_release);
         m_deadlines.clear();
         m_pendingInvocations.clear();
     }
@@ -366,6 +367,7 @@ void EeScheduler::postEvent(EeEvent event)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
+        m_eventsQueued.store(true, std::memory_order_release);
         m_checkpointPending.store(true, std::memory_order_release);
     }
     m_eventCv.notify_one();
@@ -1800,28 +1802,46 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // This runs at every guest checkpoint: take the mutex only when an event was queued. A push
+    // that races with the exchange sets the flag again and is handled at the next checkpoint.
+    if (m_eventsQueued.exchange(false, std::memory_order_acq_rel))
     {
-        std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
-    }
-    for (const EeEvent &event : pending)
-    {
-        processEvent(event);
+        std::deque<EeEvent> pending;
+        {
+            std::lock_guard lock(m_eventMutex);
+            pending.swap(m_events);
+        }
+        for (const EeEvent &event : pending)
+        {
+            processEvent(event);
+        }
     }
 
     {
-        std::lock_guard lock(m_eventMutex);
         const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
         const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
-        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
-        m_checkpointPending.store(pendingWork, std::memory_order_release);
+        const bool pendingWork = m_eventsQueued.load(std::memory_order_acquire) || cycleEventDue ||
+                                 m_stopRequested.load(std::memory_order_acquire);
+        // A push between the load above and this store could have its m_checkpointPending=true
+        // overwritten here; the push stores m_eventsQueued first, so check it again after the
+        // store (both sequentially consistent: no store-load reordering).
+        m_checkpointPending.store(pendingWork);
+        if (!pendingWork && m_eventsQueued.load())
+            m_checkpointPending.store(true);
     }
     applyPendingPreemption();
 }
 
 void EeScheduler::processDueDeadlines()
 {
+    // m_nextDeadlineCycle is the earliest deadline (kept under m_eventMutex). If none is due by the
+    // guest's cycle count there is nothing to do: skip the mutex and the clock read (this runs at
+    // every guest checkpoint).
+    {
+        const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (next == 0u || m_eeCycle < next)
+            return;
+    }
     for (;;)
     {
         std::vector<ScheduledEvent> due;

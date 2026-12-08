@@ -437,6 +437,9 @@ private:
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<EeEvent> m_events;
+    // True once an event is pushed to m_events (set under m_eventMutex), so processPendingEvents
+    // can skip the mutex when nothing was queued (it runs at every guest checkpoint).
+    std::atomic<bool> m_eventsQueued{false};
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;
