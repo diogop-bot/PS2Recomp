@@ -309,8 +309,20 @@ VU0 AOT (TIF, 2026-11-26): team select 8 -> 16 fps. Steps that carry over to any
    enable bits.
 5. Add the generated files with per-source include paths: a target-wide include change rebuilds
    every generated file.
-Compiled VU0 calls cost 80-220 ns each, against ~165 ns per VU cycle interpreted. TIF's VU1 is
-still interpreted (68% of the EE thread in the line-up).
+Compiled VU0 calls cost 80-220 ns each, against ~165 ns per VU cycle interpreted.
+
+VU1 the same way (TIF, 2026-11-26): replace the MSCAL/MSCNT callbacks after the GS bridge is
+installed, and verify with the interpreter's PATH1 packets captured from the arbiter. Lessons:
+- Before compiling a game's VU1 images, log its MPG uploads (`PS2X_VIF1_MPG_LOG=1`, with a hash per
+  upload). TIF loads overlay pieces at varying addresses, so 16 KB images never stop appearing and
+  whole-image matching leaves match play on the interpreter. Such a game needs position-independent
+  pieces, not more census runs. The generator's piece mode (`vu1_recompile.py --pieces`, see
+  tools/ports/README.md) does that: TIF's kick-off scene went from 4 to 38 fps, every VU1 run
+  compiled, 1.03M runs verified with 0 mismatches.
+- Verify long enough to meet rare data: TIF's skinning feeds garbage matrices (~1e36, FLT_MAX)
+  through MADD chains, which found three float-edge differences (`PZ` in `ps2x_vu1_gen.h`).
+- Before blaming the scheduler for host time, name the ntdll address: TIF's 17% was a timed wait
+  for the next deadline (pacing), not work.
 
 ### The GS worker thread (fork: `PS2Memory::setGsWorker`)
 - On GIF/VIF1 DMA kicks, copy the data (chained transfers already were copied) and **complete the

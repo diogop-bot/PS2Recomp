@@ -49,11 +49,11 @@ Run Python with `-I` (isolated; the tools add their own folder to `sys.path`).
 |---|---|
 | `game_ctl.ps1 start\|key <Name> [-HoldMs N]\|shot [-Name x]\|status\|stop` | Starts the game detached (logs in `logs`), presses keys in its window (it does not need focus), saves PNGs of the window, reports its state, stops it. Environment variables set before `start` are inherited, so per-game switches (`PS2X_...`, the port's own) go there. |
 | `GameWindow.psm1` | The window helpers behind `game_ctl.ps1`, for a port's own scripts: `Send-GameKey`, `Save-GameWindowImage`, `Restore-GameWindow`, `Get-GameWindowInfo`, `$GameKeys` (A-Z, 0-9, F1-F12, arrows, Enter, Escape, Space, Tab, Backspace, shifts, LCtrl). Keys are posted with their scancodes, which is what GLFW reads. |
-| `sample_profile.py [--pid N] [--seconds 15] [--top 25] [--stacks REGEX] [--lines REGEX]` | Per-thread sampling profiler with PDB symbols. Without `--pid` it launches the game and waits `--warmup` seconds first. `--stacks` lists chains of return addresses into the exe (who waits where), `--lines` counts samples per source line, `--classify LABEL=REGEX,...` attributes each sample to the first label found on its stack (e.g. `VU0=executeVU0Microprogram,VU1=syncCoreSubsystems`). `--pid` needs no config. |
+| `sample_profile.py [--pid N] [--seconds 15] [--top 25] [--stacks REGEX] [--lines REGEX]` | Per-thread sampling profiler with PDB symbols (system DLLs by their exports, so their wait functions count as waiting). Without `--pid` it launches the game and waits `--warmup` seconds first. `--stacks` lists chains of return addresses into the exe (who waits where), `--lines` counts samples per source line, `--classify LABEL=REGEX,...` attributes each sample to the first label found on its stack (e.g. `VU0=executeVU0Microprogram,VU1=syncCoreSubsystems`). `--pid` needs no config. |
 | `guest_mem.py read\|readw\|write ADDR ...`, `guest_mem.py dump FILE` | Reads floats or words from, or writes floats to, the running game's EE RAM; `dump` saves all 32 MB (same layout as `eeMemory.bin` in a PCSX2 save state). RDRAM is found by matching bytes of the ELF's first executable segment at their guest address. |
 | `decompile.ps1 <out.c> 0xADDR ...` | Ghidra pseudocode of the functions holding those addresses, from the port's project, read-only (`ghidra/DecompileFunctions.java`). Needs `GHIDRA_INSTALL_DIR`. |
 | `vu1/vudis.py <microcode.bin> [start end] [--labels]` | VU0/VU1 disassembler (mnemonics, both halves of each pair, I/E/M/D/T bits, branch labels). Input: any 16 KB micro-memory image, such as `vu1MicroMem.bin` from a PCSX2 save state or the `.vucode` files the runtime's VU1 switches write. |
-| `vu1/vu1_recompile.py [<microcode.bin> <out.cpp>] [--unit vu0] [--image-namespace NAME]` | Ahead-of-time recompiler for a VU1 (or VU0) microprogram (see below). |
+| `vu1/vu1_recompile.py [<microcode.bin> <out.cpp>] [--unit vu0] [--image-namespace NAME] [--pieces <out.cpp> <piece.bin>...]` | Ahead-of-time recompiler for a VU1 (or VU0) microprogram (see below). |
 | `vu1/bench/build.ps1 -Old <old.cpp> [-New <new.cpp>]` | Differential test and benchmark of two generated VU1 programs (see below). |
 
 ## VU1 ahead-of-time recompilation
@@ -89,6 +89,31 @@ Several images and VU0 (This Is Football, 2026-11-26):
   interpreter stops at the branch target; not modelled).
 - A branch with the E bit (`JR vi01 [E]`) ends after its delay slot with `Ctx::pc` at the branch
   target, as in the interpreter, so MSCNT continues there.
+- Product-sum results (MADD/MSUB in all forms, OPMSUB) at the edges of the float range go through
+  `PZ` (2026-11-26): the interpreter computes them in float, then takes the exact value (double)
+  when that is zero or below FLT_MIN (a zero with its sign) or above FLT_MAX (+-FLT_MAX). In float,
+  a tiny product flushes before the add (+0 for -0), and a saturated product gives FLT_MAX minus one
+  unit, or cancels a large acc to an ordinary number where the exact value overflows. Lanes whose
+  result is below 2^-95 or from 2^127 up, or whose product is from 2^127 up, are checked; others
+  cost a compare. The interpreter (game thread) runs with round-to-zero, FTZ and DAZ, like run():
+  a port that runs VU1 on another thread must set the same MXCSR there. Found with This Is
+  Football's VU1 verify (skinning matrices of about 1e36 and FLT_MAX); Midnight Club's output only
+  gains the `PZ` wrappers. Standalone check: `vu1/pz_check.cpp` (build line in its header).
+- Overlays and piece mode (`--pieces`, 2026-11-26): This Is Football loads VU1 code as pieces (a
+  kernel at 0x0000-0x1DE7, then overlays placed at different addresses, each ending with its delay
+  slot), so 16 KB images never repeat and whole-image matching can't cover them
+  (`PS2X_VIF1_MPG_LOG=1` lists the uploads with a hash of each). `vu1_recompile.py --pieces
+  <out.cpp> <piece.bin>...` compiles each piece once, position-independent: region functions take
+  the address their piece was found at (`B`), and every pc they hand on (the next region,
+  `Ctx::pc`, BAL/JALR link values) is `B` plus the offset; relative branches stay inside the piece
+  (one that leaves it is refused). Lane groups are computed over all pieces together, MAC elision
+  and static runs stop at a piece's end. The output defines `buildLayout(code, PieceLayout &)`
+  (finds every piece in micro memory, 8-byte aligned, and maps its pairs; call it when the code
+  generation changes) and `runLayout(Ctx &, startPc, layout)` (0: startPc in no known piece,
+  nothing ran; 1: ran to its end; 2: reached unknown code, `Ctx::pc` there). A byte-for-byte match
+  is that code wherever it lies, so new combinations and addresses of known pieces need nothing.
+  This Is Football's pieces come from its MPG logs (`tools/vu1_pieces.py` in that repo); its glue
+  is `src/tif_vu1_fast.cpp`. Whole-image output is unchanged.
 
 The bench (`vu1/bench`) links two generated programs into one exe, each in its own namespace
 (`/Dvu1gen=vu1old`, `/Dvu1gen=vu1new`), runs every captured input through both and compares
@@ -115,7 +140,7 @@ All off by default; the runtime reads them once at start. Pair them with `vu1/vu
 | `PS2X_VU0_BUDGET_DUMP=<file>` | At the first VU0 run cut off by its budget: `<file>.vucode`, `<file>.vumem` and `<file>.regs` (start and stop pc, VI, VF). |
 | `PS2X_XGKICK_DUMP=<file>` | First XGKICK with no EOP within 64 KB: every GIFtag walked, VI registers at the kick, code and data. Such packets are dropped and logged as `[vu1] XGKICK from ... packet dropped`. |
 | `PS2X_VU1_STORE_WATCH=<byte addr>` | VU1 stores to that quadword (pc, value, VI registers); also EE writes into VU1 data below 0x50. |
-| `PS2X_VIF1_WATCH=<qw addr>` | VIF1 UNPACKs whose destination covers that VU1 quadword. |
+| `PS2X_VIF1_WATCH=<qw addr>` | VIF1 UNPACKs whose destination covers that VU1 quadword, with the RDRAM address the data came from ("a copy" when the VIF read a copied buffer). |
 | `PS2X_VIF1_UNPACK_LOG=<n>` | The first n distinct UNPACK shapes (format, imm, count, CYCLE, TOPS), whatever the destination. |
 | `PS2X_VU0_WATCH=<pc>,<byte addr>` | Tally of the VU0 data word at that address after each VCALLMS/VCALLMSR to that pc (a result the EE reads back), every 2000 calls. |
 | `PS2X_VU0_DUMP=<file>[,<pc>]`, `PS2X_VU0_DUMP_SKIP=<n>` | Before the first VCALLMS/VCALLMSR (to that pc, after n such calls): `<file>.vucode`, `<file>.vumem` and `<file>.regs` (VF in hex, ACC/I/Q, VI). Read the code with `vudis.py`. |
@@ -124,7 +149,7 @@ All off by default; the runtime reads them once at start. Pair them with `vu1/vu
 | `PS2X_GS_READBACK_LOG=1`, `PS2X_GS_READBACK_DUMP=<prefix>` | VIF1 -> memory GS readbacks: the first 20 (destination, bytes asked and filled); the first 10 written to `<prefix>_<n>.bin`. |
 | `PS2X_INTC_LOG=1` | Every AddIntcHandler/AddDmacHandler: cause, handler, next, argument. |
 | `PS2X_VIF0_MSCAL=0` / `=drop` | A/B diagnostics: ignore VIF0 MSCAL/MSCALF, or the old behaviour (MSCAL unhandled, rest of the packet dropped). |
-| `PS2X_VIF1_MPG_LOG=1`, `PS2X_VIF1_DROP_LOG=1` | MPG uploads (then MSCAL/MSCNT); UNPACK/MPG payloads that run past their DMA chunk. |
+| `PS2X_VIF1_MPG_LOG=1`, `PS2X_VIF1_DROP_LOG=1` | MPG uploads (destination, size, first word, FNV-1a hash of the code; then MSCAL/MSCNT); UNPACK/MPG payloads that run past their DMA chunk. |
 
 How they were used (This Is Football 2005): `LONG_RUNS` showed a program never reaching its E bit,
 `TRACE` from its entry found the first wrong branch within 30 instructions, and `STORE_WATCH` +

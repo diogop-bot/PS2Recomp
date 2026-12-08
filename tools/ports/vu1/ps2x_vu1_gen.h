@@ -16,6 +16,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -81,6 +82,19 @@ namespace ps2x::vu1gen
     extern const uint8_t kProgram[];
     extern const uint32_t kProgramSize;
 
+    // Piece mode (vu1_recompile.py --pieces), for games that load their micro code as overlays at
+    // varying addresses: micro memory as the generated pieces found in it. The generated
+    // buildLayout(code, layout) fills it whenever the code changes; runLayout(c, startPc, layout)
+    // runs through it and returns 0 (startPc is in no known piece: nothing ran), 1 (ran to its end)
+    // or 2 (reached code no piece matched; Ctx::pc is there and c holds the state so far).
+    struct PieceLayout
+    {
+        const void *region[2048]; // the region function for each pair; null: no known piece
+        uint32_t base[2048];      // the address that pair's piece was found at
+        uint16_t piece[2048];     // 1 + the piece's index (pieceName()), 0: none
+        uint32_t placed;          // pieces found
+    };
+
     // ---- helpers used by the generated code ----
 
     // The stall scoreboard's max (std::max is not inlined into run() either).
@@ -128,6 +142,61 @@ namespace ps2x::vu1gen
             bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
         std::memcpy(&f, &bits, 4);
         return f;
+    }
+
+    // Product-sum results (MADD/MSUB and their ACC, bc, Q, I forms, OPMSUB) at the edges of the
+    // float range. The interpreter computes acc +- a*b in float, as here (round toward zero, FTZ and
+    // DAZ: the game thread's mode), then checks the exact value (in double): zero or below FLT_MIN
+    // gives a zero with the exact value's sign, above FLT_MAX gives +-FLT_MAX. In float a tiny
+    // product flushes to zero before the add, so the sign of a zero result is lost (+0 where the
+    // interpreter has -0), and a product that overflows saturates at FLT_MAX before the add pulls it
+    // one unit below (7F7FFFFE where the interpreter clamps to 7F7FFFFF), or cancels against a large
+    // acc to an ordinary number while the exact value overflows. Lanes whose result is below 2^-95
+    // or from 2^127 up, or whose product is from 2^127 up, are checked against the exact value; the
+    // others are left alone.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    inline __m128 pzSlow(__m128 r, __m128 acc, __m128 a, __m128 b, int lanes, bool subtract)
+    {
+        alignas(16) float rv[4], av[4], xv[4], yv[4];
+        _mm_store_ps(rv, r);
+        _mm_store_ps(av, NF(acc));
+        _mm_store_ps(xv, NF(a));
+        _mm_store_ps(yv, NF(b));
+        for (int l = 0; l < 4; ++l)
+        {
+            if ((lanes & (1 << l)) == 0)
+                continue;
+            const double product = static_cast<double>(xv[l]) * static_cast<double>(yv[l]); // exact
+            const double exact = subtract ? static_cast<double>(av[l]) - product : static_cast<double>(av[l]) + product;
+            const double magnitude = exact < 0.0 ? -exact : exact;
+            const uint32_t sign = std::signbit(exact) ? 0x80000000u : 0u;
+            if (magnitude < 1.17549435e-38) // FLT_MIN; also +-0
+                std::memcpy(&rv[l], &sign, 4);
+            else if (magnitude > 3.40282347e+38) // FLT_MAX
+            {
+                const uint32_t bits = sign | 0x7F7FFFFFu;
+                std::memcpy(&rv[l], &bits, 4);
+            }
+        }
+        return _mm_load_ps(rv);
+    }
+
+    template <bool Subtract>
+    PS2X_VU1_INLINE __m128 PZ(__m128 r, __m128 acc, __m128 a, __m128 b)
+    {
+        const __m128 magnitude = _mm_and_ps(r, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+        const __m128 edge = _mm_or_ps(_mm_cmplt_ps(magnitude, _mm_set1_ps(2.524355e-29f)),  // 2^-95
+                                      _mm_cmpge_ps(magnitude, _mm_set1_ps(1.7014118e+38f))); // 2^127
+        // A product that saturated: the sum can come out as an ordinary number where the exact value
+        // overflows (7F7FFFFE + -FLT_MAX = -2^104).
+        const __m128 product = _mm_and_ps(_mm_mul_ps(a, b), _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+        const __m128 saturated = _mm_cmpge_ps(product, _mm_set1_ps(1.7014118e+38f));
+        const int lanes = _mm_movemask_ps(_mm_or_ps(edge, saturated));
+        return lanes == 0 ? r : pzSlow(r, acc, a, b, lanes, Subtract);
     }
 
     PS2X_VU1_INLINE float lane(__m128 v, int l)

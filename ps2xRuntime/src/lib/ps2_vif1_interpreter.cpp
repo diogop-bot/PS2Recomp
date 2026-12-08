@@ -30,7 +30,10 @@ namespace
     }
 
     // PS2X_VIF1_WATCH=<qword address>: log VIF1 UNPACKs whose destination covers that VU1 address.
-    void watchVif1Unpack(uint32_t vuAddr, uint32_t count, uint32_t imm, uint32_t opcode, const VIFRegisters &r)
+    // src/rdram: the UNPACK's payload and RDRAM, to name the guest address the data came from (when
+    // the VIF reads RDRAM in place rather than a copy).
+    void watchVif1Unpack(uint32_t vuAddr, uint32_t count, uint32_t imm, uint32_t opcode, const VIFRegisters &r,
+                         const uint8_t *src, const uint8_t *rdram)
     {
         static const int watch = []
         {
@@ -59,8 +62,12 @@ namespace
         const uint32_t rel = (w - vuAddr) & 0x3FFu;
         if (rel >= count || logged.fetch_add(1) >= 200)
             return;
-        std::fprintf(stderr, "[vif1:watch] UNPACK op=0x%02X imm=0x%04X -> vu 0x%03X..+%u (tops=0x%X base=0x%X ofst=0x%X dbf=%u)%c",
-                     opcode, imm, vuAddr, count, r.tops & 0x3FFu, r.base & 0x3FFu, r.ofst & 0x3FFu, (r.stat >> 7) & 1u, 10);
+        long long guest = -1;
+        if (rdram && src >= rdram && src < rdram + PS2_RAM_SIZE)
+            guest = static_cast<long long>(src - rdram);
+        std::fprintf(stderr, "[vif1:watch] UNPACK op=0x%02X imm=0x%04X -> vu 0x%03X..+%u (tops=0x%X base=0x%X ofst=0x%X dbf=%u) from %s0x%llX%c",
+                     opcode, imm, vuAddr, count, r.tops & 0x3FFu, r.base & 0x3FFu, r.ofst & 0x3FFu, (r.stat >> 7) & 1u,
+                     guest >= 0 ? "RDRAM " : "a copy ", static_cast<unsigned long long>(guest >= 0 ? guest : 0), 10);
     }
 }
 
@@ -1102,7 +1109,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     uint32_t vuAddr = static_cast<uint32_t>(imm) & 0x3FFu;
                     if ((imm & 0x8000u) != 0u)
                         vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
-                    watchVif1Unpack(vuAddr, writeVectorCount, imm, opcode, vif1_regs);
+                    watchVif1Unpack(vuAddr, writeVectorCount, imm, opcode, vif1_regs, data + pos, m_rdram);
                     fastUnpack(m_vu1Data, data + pos, writeVectorCount, vuAddr, cl, wl, (imm & 0x4000u) != 0u,
                                vif1_regs.mode & 3u, (opcode & 0x10u) != 0u ? vif1_regs.mask : 0u, vif1_regs.row, vif1_regs.col);
                 }
@@ -1259,11 +1266,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     markVU1CodeModified();
                     static const bool mpgLog = std::getenv("PS2X_VIF1_MPG_LOG") != nullptr;
                     static std::atomic<int> mpgLogged{0};
-                    if (mpgLog && mpgLogged.fetch_add(1) < 400)
+                    if (mpgLog && mpgLogged.fetch_add(1) < 4000)
                     {
                         uint32_t first = 0;
                         std::memcpy(&first, data + pos, 4);
-                        std::fprintf(stderr, "[vif1:mpg] dest=0x%04X bytes=0x%X first=%08X%c", destAddr, copyBytes, first, 10);
+                        uint64_t hash = 1469598103934665603ull; // FNV-1a of the uploaded code
+                        for (uint32_t i = 0; i < copyBytes; ++i)
+                            hash = (hash ^ data[pos + i]) * 1099511628211ull;
+                        std::fprintf(stderr, "[vif1:mpg] dest=0x%04X bytes=0x%X first=%08X hash=%016llx%c", destAddr,
+                                     copyBytes, first, static_cast<unsigned long long>(hash), 10);
                         if (destAddr >= 0x1E00u)
                             s_mpgLogArmed = true;
                     }
@@ -1351,7 +1362,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
-            watchVif1Unpack(vuAddr, writeVectorCount, imm, opcode, vif1_regs);
+            watchVif1Unpack(vuAddr, writeVectorCount, imm, opcode, vif1_regs, data + pos, m_rdram);
 
             if (totalBytes > 0 && pos + totalBytes > sizeBytes)
                 noteVif1Drop("UNPACK", totalBytes, sizeBytes - pos, cmd);

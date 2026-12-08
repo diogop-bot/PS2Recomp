@@ -33,6 +33,24 @@ UNIT = 'vu1'
 # (Ctx::haltEnable) the interpreter stops right after such a pair (no delay slot, even with the E
 # bit) and reports the stop in VPU_STAT; the generated code does the same. Filled in main().
 DT_PAIRS = {}
+# Piece mode (--pieces): each piece is compiled position-independent. Its region functions take B,
+# the address the piece was found at, and every pc they hand on (the next region, Ctx::pc, link
+# values) is B plus the offset in the piece. Off: the literal addresses of a whole image.
+PIECE = False
+
+
+def pcx(v):
+    """A micro memory address the generated code hands on (next region, Ctx::pc)."""
+    if PIECE:
+        return '((B + 0x%04Xu) & 0x%Xu)' % (v, CODE_MASK)
+    return '0x%04Xu' % v
+
+
+def link(pc):
+    """The link value BAL/JALR at pc write: the address after the delay slot, in pairs."""
+    if PIECE:
+        return 'static_cast<int32_t>(((B + 0x%Xu) & 0x%Xu) >> 3)' % (pc + 16, CODE_MASK)
+    return str((pc + 16) // 8)
 
 
 def blend_imm(dest):
@@ -159,6 +177,12 @@ def upper_code(up):
     def mul(a, b):
         return '_mm_mul_ps(%s, %s)' % (a, b)
 
+    def madd(a, b, accum=acc):  # acc + a*b, the sign of a zero result as the interpreter's (PZ)
+        return 'PZ<false>(%s, %s, %s, %s)' % (add(accum, mul(a, b)), accum, a, b)
+
+    def msub(a, b, accum=acc):  # acc - a*b
+        return 'PZ<true>(%s, %s, %s, %s)' % (sub(accum, mul(a, b)), accum, a, b)
+
     yzx = '_mm_shuffle_ps(%s, %s, _MM_SHUFFLE(3, 0, 2, 1))' % (vs, vs)
     zxy = '_mm_shuffle_ps(%s, %s, _MM_SHUFFLE(3, 1, 0, 2))' % (vt, vt)
     cross = '_mm_blend_ps(%s, _mm_setzero_ps(), 8)'
@@ -166,7 +190,7 @@ def upper_code(up):
     if op <= 0x2F:
         b = op & 3
         table = {
-            0: add(vs, bc(b)), 1: sub(vs, bc(b)), 2: add(acc, mul(vs, bc(b))), 3: sub(acc, mul(vs, bc(b))),
+            0: add(vs, bc(b)), 1: sub(vs, bc(b)), 2: madd(vs, bc(b)), 3: msub(vs, bc(b)),
             4: '_mm_max_ps(%s, %s)' % (vsf, bc(b, vtf)), 5: '_mm_min_ps(%s, %s)' % (vsf, bc(b, vtf)),
             6: mul(vs, bc(b)),
         }
@@ -177,11 +201,11 @@ def upper_code(up):
             simple = {
                 0x1C: (mul(vs, q), True), 0x1D: ('_mm_max_ps(%s, %s)' % (vsf, if_), False), 0x1E: (mul(vs, i), True),
                 0x1F: ('_mm_min_ps(%s, %s)' % (vsf, if_), False), 0x20: (add(vs, q), True),
-                0x21: (add(acc, mul(vs, q)), True), 0x22: (add(vs, i), True), 0x23: (add(acc, mul(vs, i)), True),
-                0x24: (sub(vs, q), True), 0x25: (sub(acc, mul(vs, q)), True), 0x26: (sub(vs, i), True),
-                0x27: (sub(acc, mul(vs, i)), True), 0x28: (add(vs, vt), True), 0x29: (add(acc, mul(vs, vt)), True),
+                0x21: (madd(vs, q), True), 0x22: (add(vs, i), True), 0x23: (madd(vs, i), True),
+                0x24: (sub(vs, q), True), 0x25: (msub(vs, q), True), 0x26: (sub(vs, i), True),
+                0x27: (msub(vs, i), True), 0x28: (add(vs, vt), True), 0x29: (madd(vs, vt), True),
                 0x2A: (mul(vs, vt), True), 0x2B: ('_mm_max_ps(%s, %s)' % (vsf, vtf), False), 0x2C: (sub(vs, vt), True),
-                0x2D: (sub(acc, mul(vs, vt)), True), 0x2E: (cross % sub(acc, mul(yzx, zxy)), True),
+                0x2D: (msub(vs, vt), True), 0x2E: (cross % msub(yzx, zxy), True),
                 0x2F: ('_mm_min_ps(%s, %s)' % (vsf, vtf), False),
             }
             expr, flags = simple[op]
@@ -190,7 +214,7 @@ def upper_code(up):
     sp = special_of(up)
     if sp <= 0x0F or 0x18 <= sp <= 0x1B:
         b = sp & 3
-        group = {0: add(vs, bc(b)), 1: sub(vs, bc(b)), 2: add(acc, mul(vs, bc(b))), 3: sub(acc, mul(vs, bc(b))),
+        group = {0: add(vs, bc(b)), 1: sub(vs, bc(b)), 2: madd(vs, bc(b)), 3: msub(vs, bc(b)),
                  6: mul(vs, bc(b))}[sp >> 2]
         return ['const __m128 U = %s;' % group], ('acc',), dest, True
     if 0x10 <= sp <= 0x13:
@@ -206,10 +230,10 @@ def upper_code(up):
     if sp == 0x1F:
         return ['clipOp(c, vf[%d], vf[%d], cycle);' % (fs, ft)], None, 0, False
     accops = {
-        0x1C: mul(vs, q), 0x1E: mul(vs, i), 0x20: add(vs, q), 0x21: add(acc, mul(vs, q)), 0x22: add(vs, i),
-        0x23: add(acc, mul(vs, i)), 0x24: sub(vs, q), 0x25: sub(acc, mul(vs, q)), 0x26: sub(vs, i),
-        0x27: sub(acc, mul(vs, i)), 0x28: add(vs, vt), 0x29: add(acc, mul(vs, vt)), 0x2A: mul(vs, vt),
-        0x2C: sub(vs, vt), 0x2D: sub(acc, mul(vs, vt)), 0x2E: cross % mul(yzx, zxy),
+        0x1C: mul(vs, q), 0x1E: mul(vs, i), 0x20: add(vs, q), 0x21: madd(vs, q), 0x22: add(vs, i),
+        0x23: madd(vs, i), 0x24: sub(vs, q), 0x25: msub(vs, q), 0x26: sub(vs, i),
+        0x27: msub(vs, i), 0x28: add(vs, vt), 0x29: madd(vs, vt), 0x2A: mul(vs, vt),
+        0x2C: sub(vs, vt), 0x2D: msub(vs, vt), 0x2E: cross % mul(yzx, zxy),
     }
     if sp in accops:
         return ['const __m128 U = %s;' % accops[sp]], ('acc',), dest, True
@@ -389,7 +413,7 @@ def lower_code(lo, pc):
     elif hi in (0x20, 0x21):
         target = (pc + 8 + imm * 8) & CODE_MASK
         if hi == 0x21:
-            set_vi(vit, str((pc + 16) // 8))
+            set_vi(vit, link(pc))
         branch = ('always', None, target)
     elif hi in (0x24, 0x25):
         # JR/JALR read the live VI (PCSX2 microVU and interpreter): the "old VI" branch quirk is
@@ -397,7 +421,7 @@ def lower_code(lo, pc):
         lines.append('const uint32_t jt = (static_cast<uint32_t>(static_cast<uint16_t>(%s)) * 8u) & 0x%Xu;'
                      % ('vi[%d]' % vis if vis else '0', CODE_MASK))
         if hi == 0x25:
-            set_vi(vit, str((pc + 16) // 8))
+            set_vi(vit, link(pc))
         branch = ('jump', None, None)
     elif hi in (0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F):
         target = (pc + 8 + imm * 8) & CODE_MASK
@@ -870,7 +894,7 @@ def fast_copy(run, info, edge):
     tail = ['cycle = cycle0 + %du;' % run.length]
     kind = run.exits[0][0]
     if kind == 'exit':
-        tail += marks + ['c.pc = 0x%04Xu;' % run.exits[0][1], '{ next = kExit; goto leave; }']
+        tail += marks + ['c.pc = %s;' % pcx(run.exits[0][1]), '{ next = kExit; goto leave; }']
     elif kind == 'jump':
         tail += marks + ['{ next = jt; goto leave; }']
     elif kind == 'cond':
@@ -922,82 +946,50 @@ def fast_copy(run, info, edge):
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description='Recompile a VU1 micro program into C++.')
-    ap.add_argument('paths', nargs='*', metavar='PATH', help='<vu1_microcode.bin> <out.cpp>')
-    ap.add_argument('--port', default=None, help='ps2port.json (when the paths are not given)')
-    ap.add_argument('--header', default='ps2x_vu1_gen.h', help='the model header the output includes')
-    ap.add_argument('--namespace', default='ps2x::vu1gen', help="the model header's namespace")
-    ap.add_argument('--unit', choices=('vu1', 'vu0'), default='vu1', help='the VU the program runs on')
-    ap.add_argument('--image-namespace', default=None,
-                    help="a namespace for this image inside the model's (several images in one exe)")
-    args = ap.parse_args()
-    global CODE_MASK, UNIT
-    UNIT = args.unit
-    CODE_MASK = 0xFFF if UNIT == 'vu0' else 0x3FFF
-    if len(args.paths) == 2:
-        src, dst = args.paths
-    elif not args.paths:
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        import ps2port
-        port = ps2port.load(args.port)
-        vu1 = port.section('vu1')
-        if not vu1.get('microcode') or not vu1.get('program'):
-            sys.exit('%s has no vu1.microcode / vu1.program' % port.path)
-        src, dst = port.resolve(vu1['microcode']), port.resolve(vu1['program'])
-    else:
-        ap.error('give both <vu1_microcode.bin> and <out.cpp>, or neither')
-    code = open(src, 'rb').read()
-    if len(code) > CODE_MASK + 1:
-        sys.exit('%s: %d bytes is larger than %s micro memory' % (src, len(code), UNIT.upper()))
-    n = len(code) // 8
-    pairs = [struct.unpack_from('<II', code, 8 * k) for k in range(n)]
+class Program:
+    """One program's analysis: its pairs, regions, per-pair code and statically scheduled runs."""
+    pass
+
+
+def analyze(code, union_lane_groups=None):
+    """Analyses one program (a whole image, or one piece in piece mode). DT_PAIRS and DEAD_MAC are
+    per program and refilled here; lane groups are computed here unless union_lane_groups is given
+    (piece mode computes them once over all pieces, so every region agrees on the ready-time
+    layout)."""
+    p = Program()
+    p.code = code
+    p.n = n = len(code) // 8
+    p.pairs = pairs = [struct.unpack_from('<II', code, 8 * k) for k in range(n)]
+    DT_PAIRS.clear()
+    DEAD_MAC.clear()
     for k, (lo, up) in enumerate(pairs):
         bits = (1 if (up >> 28) & 1 else 0) | (2 if (up >> 27) & 1 else 0)
         if bits:
             DT_PAIRS[k] = bits
-    lane_groups(pairs)
+    if union_lane_groups is None:
+        lane_groups(pairs)
     mac_elision(pairs)
-    regions = partition(pairs, n)
-    region_of = [0] * n
+    p.regions = regions = partition(pairs, n)
+    p.region_of = region_of = [0] * n
     for i, (a, b) in enumerate(regions):
         for k in range(a, b):
             region_of[k] = i
-    info = [pair_code(pairs, k, 8 * k) for k in range(n)]
+    p.info = info = [pair_code(pairs, k, 8 * k) for k in range(n)]
     leaders = find_leaders(info, n, regions)
-    runs = {}
+    p.runs = runs = {}
     for a, b in regions:
         for t in range(a, b):
             if t in leaders:
                 run = build_run(info, t, b, leaders)
                 if run:
                     runs[t] = run
-    fast_pairs = sum(len(r.seq) for r in runs.values())
+    p.fast_pairs = sum(len(r.seq) for r in runs.values())
+    p.dt = dict(DT_PAIRS)
+    return p
 
-    out = ['// Generated by vu1_recompile.py from %s. Do not edit.' % os.path.basename(src),
-           '// Derived from game code: not tracked in git.',
-           '#include "%s"' % args.header, '', '#include <cmath>', '',
-           'namespace %s' % (args.namespace + ('::' + args.image_namespace if args.image_namespace else '')), '{']
-    if UNIT == 'vu0':
-        out += ['// VU0 data memory is 4 KB: this hides the 16 KB dataAddr() of the model.',
-                'PS2X_VU1_INLINE uint32_t dataAddr(int32_t qwordIndex)',
-                '{',
-                '    return (static_cast<uint32_t>(qwordIndex) * 16u) & 0xFFFu;',
-                '}', '']
-    if args.image_namespace:
-        # The model header declares these for its own namespace only; without the declarations the
-        # const definitions below would have internal linkage.
-        out += ['extern const uint8_t kProgram[];', 'extern const uint32_t kProgramSize;',
-                'bool run(Ctx &c, uint32_t startPc);', '']
-    out.append('const uint32_t kProgramSize = %d;' % len(code))
-    out.append('const uint8_t kProgram[] = {')
-    for i in range(0, len(code), 32):
-        out.append('    ' + ', '.join('0x%02X' % b for b in code[i:i + 32]) + ',')
-    out.append('};')
-    out += ['',
-            'namespace',
-            '{',
-            '// Machine state between regions. Inside a region, the registers, timing and scoreboard entries',
+
+def st_struct():
+    return ['// Machine state between regions. Inside a region, the registers, timing and scoreboard entries',
             '// it uses live in locals (MSVC treats every store to mem as possibly aliasing memory, so',
             '// members would be reloaded after each one).',
             'struct St',
@@ -1014,12 +1006,17 @@ def main():
             'constexpr uint32_t kExit = 0xFFFFFFFFu;',
             '']
 
+
+def emit_regions(p):
+    """The region functions of program p (DT_PAIRS and DEAD_MAC must still be p's)."""
+    n, regions, region_of, info, runs = p.n, p.regions, p.region_of, p.info, p.runs
+    out = []
     for ri, (a, b) in enumerate(regions):
         def go(target, ri=ri):
             t = target // 8
             if target % 8 == 0 and t < n and region_of[t] == ri:
                 return 'goto L_%04X;' % target
-            return '{ next = 0x%04Xu; goto leave; }' % target
+            return '{ next = %s; goto leave; }' % pcx(target)
 
         def edge(target, src, ri=ri):
             t = target // 8
@@ -1027,7 +1024,7 @@ def main():
                 if t in runs and decided(src, runs[t]):
                     return 'goto F_%04X;' % target, runs[t]
                 return 'goto L_%04X;' % target, None
-            return '{ next = 0x%04Xu; goto leave; }' % target, None
+            return '{ next = %s; goto leave; }' % pcx(target), None
 
         body = []
         for k in range(a, b):
@@ -1045,7 +1042,7 @@ def main():
                 body.append('    if ((c.haltEnable & %du) != 0u) // D/T bit: stop after this pair' % DT_PAIRS[k])
                 body.append('    {')
                 body.append('        c.stopped = c.haltEnable & %du;' % DT_PAIRS[k])
-                body.append('        c.pc = 0x%04Xu;' % ((pc + 8) & CODE_MASK))
+                body.append('        c.pc = %s;' % pcx((pc + 8) & CODE_MASK))
                 body.append('        next = kExit;')
                 body.append('        goto leave;')
                 body.append('    }')
@@ -1096,14 +1093,14 @@ def main():
                     # the interpreter, the delay slot runs, the branch resolves and the program ends
                     # there, so MSCNT continues at the branch target (or after the slot when not taken).
                     if branch[0] == 'always':
-                        body.append('    c.pc = 0x%04Xu;' % branch[2])
+                        body.append('    c.pc = %s;' % pcx(branch[2]))
                     elif branch[0] == 'cond':
-                        body.append('    c.pc = tk ? 0x%04Xu : 0x%04Xu;' % (branch[2], (pc + 16) & CODE_MASK))
+                        body.append('    c.pc = tk ? %s : %s;' % (pcx(branch[2]), pcx((pc + 16) & CODE_MASK)))
                     else:
                         body.append('    c.pc = jt;')
                     body.append('    { next = kExit; goto leave; }')
                 elif ebit:
-                    body.append('    c.pc = 0x%04Xu;' % ((pc + 16) & CODE_MASK))
+                    body.append('    c.pc = %s;' % pcx((pc + 16) & CODE_MASK))
                     body.append('    { next = kExit; goto leave; }')
                 elif branch[0] == 'always':
                     body.append('    ' + go(branch[2]))
@@ -1113,7 +1110,7 @@ def main():
                 else:
                     body.append('    { next = jt; goto leave; }')
             body.append('}')
-        body.append('    next = 0x%04Xu; // the next region' % (8 * b))
+        body.append('    next = %s; // the next region' % pcx(8 * b))
         body.append('    goto leave;')
         for t in range(a, b):
             if t in runs:
@@ -1127,7 +1124,10 @@ def main():
         names = sorted({m for line in body for m in STATE_NAME.findall(line)}, key=state_key)
 
         out.append('// pairs 0x%04X..0x%04X' % (8 * a, 8 * (b - 1)))
-        out.append('uint32_t region_%04X(Ctx &c, St &s, uint32_t pc)' % (8 * a))
+        if PIECE:
+            out.append('uint32_t region_%04X(Ctx &c, St &s, uint32_t pc, uint32_t B)' % (8 * a))
+        else:
+            out.append('uint32_t region_%04X(Ctx &c, St &s, uint32_t pc)' % (8 * a))
         out.append('{')
         out += ['    ' + state_decl(name)[0] for name in names]
         out += ['    __m128 acc = s.acc;',
@@ -1137,7 +1137,7 @@ def main():
                 '    uint32_t cycle = s.cycle, xgkickDone = s.xgkickDone, cycle0 = 0u;',
                 '    int32_t bbReg = s.bbReg, bbVal = s.bbVal;',
                 '    uint32_t next;',
-                '    switch (pc)',
+                '    switch (pc - B)' if PIECE else '    switch (pc)',
                 '    {']
         out += ['    case 0x%04X: goto L_%04X;' % (8 * k, 8 * k) for k in range(a, b)]
         out += ['    default: next = pc; goto leave;', '    }']
@@ -1154,18 +1154,18 @@ def main():
                 '    return next;',
                 '}',
                 '']
+    return out
 
-    out.append('using RegionFn = uint32_t (*)(Ctx &, St &, uint32_t);')
-    out.append('// The region holding each pair.')
-    out.append('const RegionFn kRegionOf[%d] = {' % n)
-    for i in range(0, n, 8):
-        out.append('    ' + ', '.join('region_%04X' % (8 * regions[region_of[k]][0]) for k in range(i, min(i + 8, n))) + ',')
-    out += ['};', '} // namespace', '',
-            'bool run(Ctx &c, uint32_t startPc)',
-            '{',
-            '    if ((startPc & 7u) != 0u || startPc >= kProgramSize)',
-            '        return false;',
-            '    const unsigned int savedCsr = _mm_getcsr();',
+
+def region_table(p):
+    out = []
+    for i in range(0, p.n, 8):
+        out.append('    ' + ', '.join('region_%04X' % (8 * p.regions[p.region_of[k]][0]) for k in range(i, min(i + 8, p.n))) + ',')
+    return out
+
+
+def run_prologue(always_dt):
+    return ['    const unsigned int savedCsr = _mm_getcsr();',
             '    _mm_setcsr((savedCsr & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u); // round to zero, FTZ, DAZ',
             '    St s;',
             '    for (int r = 0; r < 32; ++r) s.vf[r] = c.vf[r];',
@@ -1183,8 +1183,226 @@ def main():
             '    c.macCount = 0u;',
             '    c.clipCount = 0u;',
             '    c.workingClip = c.clip;',
-            ] + (['    c.stopped = 0u;'] if DT_PAIRS else []) + [
+            ] + (['    c.stopped = 0u;'] if always_dt else [])
+
+
+RUN_EPILOGUE = ['    for (int r = 1; r < 32; ++r) c.vf[r] = s.vf[r];',
+                '    c.acc = s.acc;',
+                '    for (int r = 1; r < 16; ++r) c.vi[r] = s.vi[r];',
+                '    c.i = s.I;',
+                '    c.q = s.qp.pending ? s.qp.value : s.qp.q;',
+                '    c.cycles = umax(s.cycle, s.xgkickDone);',
+                '    if (c.macCount) c.mac = macOf(c.macRing[(c.macCount - 1u) & 7u]);',
+                '    if (c.clipCount) c.clip = c.clipRing[(c.clipCount - 1u) & 7u].clip;',
+                '    _mm_setcsr(savedCsr);']
+
+
+def byte_array(name, code):
+    out = ['const uint8_t %s[] = {' % name]
+    for i in range(0, len(code), 32):
+        out.append('    ' + ', '.join('0x%02X' % b for b in code[i:i + 32]) + ',')
+    out.append('};')
+    return out
+
+
+def main_pieces(args):
+    """--pieces <out.cpp> <piece.bin>...: every piece compiled once, position-independent, into one
+    file, with buildLayout() (find the pieces in micro memory) and runLayout() (run through them)."""
+    global PIECE
+    PIECE = True
+    dst, srcs = args.paths[0], args.paths[1:]
+    if not srcs:
+        sys.exit('--pieces needs <out.cpp> and at least one piece')
+    codes = []
+    for src in srcs:
+        code = open(src, 'rb').read()
+        if len(code) % 8 or not code or len(code) > CODE_MASK + 1:
+            sys.exit('%s: %d bytes is not a piece of %s micro memory' % (src, len(code), UNIT.upper()))
+        name = os.path.splitext(os.path.basename(src))[0]
+        name = re.sub(r'[^0-9A-Za-z_]', '_', name)
+        codes.append((name, code))
+    # One ready-time layout for all pieces: a run crosses pieces through the shared St.
+    union = []
+    for _, code in codes:
+        union += [struct.unpack_from('<II', code, 8 * k) for k in range(len(code) // 8)]
+    lane_groups(union)
+    ns = args.namespace + ('::' + args.image_namespace if args.image_namespace else '')
+    out = ['// Generated by vu1_recompile.py --pieces from %d pieces. Do not edit.' % len(codes),
+           '// Derived from game code: not tracked in git.',
+           '#include "%s"' % args.header, '', '#include <cmath>', '',
+           'namespace %s' % ns, '{']
+    if UNIT == 'vu0':
+        out += ['// VU0 data memory is 4 KB: this hides the 16 KB dataAddr() of the model.',
+                'PS2X_VU1_INLINE uint32_t dataAddr(int32_t qwordIndex)',
+                '{',
+                '    return (static_cast<uint32_t>(qwordIndex) * 16u) & 0xFFFu;',
+                '}', '']
+    out += ['bool buildLayout(const uint8_t *code, PieceLayout &layout);',
+            'int runLayout(Ctx &c, uint32_t startPc, const PieceLayout &layout);',
+            'const char *pieceName(uint32_t index);',
+            'extern const uint32_t kPieceCount;',
+            'const uint32_t kPieceCount = %du;' % len(codes), '',
+            'namespace', '{']
+    out += st_struct()
+    out += ['// Region functions take the address their piece was found at (B): every pc they hand on',
+            '// (the next region, Ctx::pc, link values) is B plus the offset in the piece.',
+            'using RegionFn = uint32_t (*)(Ctx &, St &, uint32_t, uint32_t);', '']
+    total_pairs = total_regions = total_runs = total_fast = 0
+    for name, code in codes:
+        p = analyze(code, union_lane_groups=True)
+        out += ['namespace p_%s' % name, '{']
+        out += byte_array('kCode', code)
+        out += emit_regions(p)
+        out.append('const RegionFn kRegionOf[%d] = {' % p.n)
+        out += region_table(p)
+        out += ['};', '} // namespace p_%s' % name, '']
+        total_pairs += p.n
+        total_regions += len(p.regions)
+        total_runs += len(p.runs)
+        total_fast += p.fast_pairs
+    out += ['struct PieceDef',
+            '{',
+            '    const char *name;',
+            '    const uint8_t *code;',
+            '    uint32_t size;',
+            '    const RegionFn *regions;',
+            '};',
+            'const PieceDef kPieceDefs[%d] = {' % len(codes)]
+    out += ['    {"%s", p_%s::kCode, %du, p_%s::kRegionOf},' % (name, name, len(code), name) for name, code in codes]
+    out += ['};', '} // namespace', '',
+            'const char *pieceName(uint32_t index)',
+            '{',
+            '    return index < kPieceCount ? kPieceDefs[index].name : "?";',
+            '}', '',
+            '// Finds every piece wherever its bytes are in micro memory (8-byte aligned) and maps each of its',
+            '// pairs to its region function. A byte-for-byte match is that code, wherever it is, because the',
+            '// pieces are compiled position-independent. Where two matches overlap, the first piece listed wins.',
+            'bool buildLayout(const uint8_t *code, PieceLayout &layout)',
+            '{',
+            '    constexpr uint32_t kSize = %du;' % (CODE_MASK + 1),
+            '    std::memset(layout.region, 0, sizeof(layout.region));',
+            '    std::memset(layout.piece, 0, sizeof(layout.piece));',
+            '    layout.placed = 0u;',
+            '    for (uint32_t index = 0; index < kPieceCount; ++index)',
+            '    {',
+            '        const PieceDef &d = kPieceDefs[index];',
+            '        for (uint32_t at = 0; at + d.size <= kSize; at += 8u)',
+            '        {',
+            '            if (std::memcmp(code + at, d.code, 8) != 0 || std::memcmp(code + at, d.code, d.size) != 0)',
+            '                continue;',
+            '            bool free = true;',
+            '            for (uint32_t k = 0; k < d.size / 8u && free; ++k)',
+            '                free = layout.region[at / 8u + k] == nullptr;',
+            '            if (!free)',
+            '                continue;',
+            '            for (uint32_t k = 0; k < d.size / 8u; ++k)',
+            '            {',
+            '                layout.region[at / 8u + k] = reinterpret_cast<const void *>(d.regions[k]);',
+            '                layout.base[at / 8u + k] = at;',
+            '                layout.piece[at / 8u + k] = static_cast<uint16_t>(index + 1u);',
+            '            }',
+            '            ++layout.placed;',
+            '            at += d.size - 8u;',
+            '        }',
+            '    }',
+            '    return layout.placed != 0u;',
+            '}', '',
+            '// 0: startPc is not in a known piece (nothing ran); 1: the program ran to its end; 2: it reached',
+            '// code no piece matched, with Ctx::pc there and the state so far in c (the caller decides).',
+            'int runLayout(Ctx &c, uint32_t startPc, const PieceLayout &layout)',
+            '{',
+            '    if ((startPc & 7u) != 0u || startPc > 0x%Xu || layout.region[startPc >> 3] == nullptr)' % CODE_MASK,
+            '        return 0;']
+    out += run_prologue(True)
+    out += ['    int result = 1;',
             '    uint32_t pc = startPc;',
+            '    while (pc != kExit)',
+            '    {',
+            '        const void *region = (pc & 7u) == 0u && pc <= 0x%Xu ? layout.region[pc >> 3] : nullptr;' % CODE_MASK,
+            '        if (region == nullptr)',
+            '        {',
+            '            c.pc = pc;',
+            '            result = 2;',
+            '            break;',
+            '        }',
+            '        pc = reinterpret_cast<RegionFn>(region)(c, s, pc, layout.base[pc >> 3]);',
+            '    }']
+    out += RUN_EPILOGUE
+    out += ['    return result;', '}', '}']
+    with open(dst, 'w', newline='\n') as f:
+        f.write('\n'.join(out) + '\n')
+    print('%d pieces, %d pairs in %d regions, %d runs with a static schedule (%d pairs) -> %s (%d lines)'
+          % (len(codes), total_pairs, total_regions, total_runs, total_fast, dst, len(out)))
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Recompile a VU1 micro program into C++.')
+    ap.add_argument('paths', nargs='*', metavar='PATH', help='<vu1_microcode.bin> <out.cpp>, or with --pieces <out.cpp> <piece.bin>...')
+    ap.add_argument('--port', default=None, help='ps2port.json (when the paths are not given)')
+    ap.add_argument('--header', default='ps2x_vu1_gen.h', help='the model header the output includes')
+    ap.add_argument('--namespace', default='ps2x::vu1gen', help="the model header's namespace")
+    ap.add_argument('--unit', choices=('vu1', 'vu0'), default='vu1', help='the VU the program runs on')
+    ap.add_argument('--image-namespace', default=None,
+                    help="a namespace for this image inside the model's (several images in one exe)")
+    ap.add_argument('--pieces', action='store_true',
+                    help='compile code pieces (overlays) position-independent, with a layout driver')
+    args = ap.parse_args()
+    global CODE_MASK, UNIT
+    UNIT = args.unit
+    CODE_MASK = 0xFFF if UNIT == 'vu0' else 0x3FFF
+    if args.pieces:
+        main_pieces(args)
+        return
+    if len(args.paths) == 2:
+        src, dst = args.paths
+    elif not args.paths:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import ps2port
+        port = ps2port.load(args.port)
+        vu1 = port.section('vu1')
+        if not vu1.get('microcode') or not vu1.get('program'):
+            sys.exit('%s has no vu1.microcode / vu1.program' % port.path)
+        src, dst = port.resolve(vu1['microcode']), port.resolve(vu1['program'])
+    else:
+        ap.error('give both <vu1_microcode.bin> and <out.cpp>, or neither')
+    code = open(src, 'rb').read()
+    if len(code) > CODE_MASK + 1:
+        sys.exit('%s: %d bytes is larger than %s micro memory' % (src, len(code), UNIT.upper()))
+    p = analyze(code)
+    n = p.n
+
+    out = ['// Generated by vu1_recompile.py from %s. Do not edit.' % os.path.basename(src),
+           '// Derived from game code: not tracked in git.',
+           '#include "%s"' % args.header, '', '#include <cmath>', '',
+           'namespace %s' % (args.namespace + ('::' + args.image_namespace if args.image_namespace else '')), '{']
+    if UNIT == 'vu0':
+        out += ['// VU0 data memory is 4 KB: this hides the 16 KB dataAddr() of the model.',
+                'PS2X_VU1_INLINE uint32_t dataAddr(int32_t qwordIndex)',
+                '{',
+                '    return (static_cast<uint32_t>(qwordIndex) * 16u) & 0xFFFu;',
+                '}', '']
+    if args.image_namespace:
+        # The model header declares these for its own namespace only; without the declarations the
+        # const definitions below would have internal linkage.
+        out += ['extern const uint8_t kProgram[];', 'extern const uint32_t kProgramSize;',
+                'bool run(Ctx &c, uint32_t startPc);', '']
+    out.append('const uint32_t kProgramSize = %d;' % len(code))
+    out += byte_array('kProgram', code)
+    out += ['', 'namespace', '{']
+    out += st_struct()
+    out += emit_regions(p)
+
+    out.append('using RegionFn = uint32_t (*)(Ctx &, St &, uint32_t);')
+    out.append('// The region holding each pair.')
+    out.append('const RegionFn kRegionOf[%d] = {' % n)
+    out += region_table(p)
+    out += ['};', '} // namespace', '',
+            'bool run(Ctx &c, uint32_t startPc)',
+            '{',
+            '    if ((startPc & 7u) != 0u || startPc >= kProgramSize)',
+            '        return false;']
+    out += run_prologue(bool(p.dt))
+    out += ['    uint32_t pc = startPc;',
             '    while (pc != kExit)',
             '    {',
             '        if ((pc & 7u) != 0u || pc >= kProgramSize)',
@@ -1193,23 +1411,14 @@ def main():
             '            break;',
             '        }',
             '        pc = kRegionOf[pc >> 3](c, s, pc);',
-            '    }',
-            '    for (int r = 1; r < 32; ++r) c.vf[r] = s.vf[r];',
-            '    c.acc = s.acc;',
-            '    for (int r = 1; r < 16; ++r) c.vi[r] = s.vi[r];',
-            '    c.i = s.I;',
-            '    c.q = s.qp.pending ? s.qp.value : s.qp.q;',
-            '    c.cycles = umax(s.cycle, s.xgkickDone);',
-            '    if (c.macCount) c.mac = macOf(c.macRing[(c.macCount - 1u) & 7u]);',
-            '    if (c.clipCount) c.clip = c.clipRing[(c.clipCount - 1u) & 7u].clip;',
-            '    _mm_setcsr(savedCsr);',
-            '    return true;',
-            '}', '}']
+            '    }']
+    out += RUN_EPILOGUE
+    out += ['    return true;', '}', '}']
     # Branch targets must be pair labels inside the program.
     with open(dst, 'w', newline='\n') as f:
         f.write('\n'.join(out) + '\n')
     print('%d pairs in %d regions, %d runs with a static schedule (%d pairs) -> %s (%d lines)'
-          % (n, len(regions), len(runs), fast_pairs, dst, len(out)))
+          % (n, len(p.regions), len(p.runs), p.fast_pairs, dst, len(out)))
 
 
 if __name__ == '__main__':

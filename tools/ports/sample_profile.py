@@ -5,7 +5,7 @@ usage: python -I sample_profile.py [--port ps2port.json] [--warmup 30] [--second
 
 Launches the port's exe on its ELF (from ps2port.json, see README.md), waits for the warm-up,
 then repeatedly suspends each thread, reads its RIP and resumes it. Samples are symbolised
-from the exe's PDB with dbghelp and reported per thread (busiest threads first).
+from the exe's PDB with dbghelp (system DLLs from their export tables) and reported per thread (busiest threads first).
 The game is stopped at the end. With --pid, a running game is sampled instead and left running
 (no port config is needed then).
 With --stacks, samples whose function matches REGEX also scan the thread's stack for return
@@ -15,6 +15,7 @@ With --classify LABEL=REGEX,..., every sample is attributed to the first label w
 its function or a return address on its stack (e.g. VU0=executeVU0Microprogram,VU1=syncCoreSubsystems).
 """
 import argparse
+import bisect
 import collections
 import ctypes
 import ctypes.wintypes as wt
@@ -103,6 +104,56 @@ def load_symbols(proc):
         dbghelp.SymLoadModuleEx(proc, None, module_path(proc, mods[i]), None, info.lpBaseOfDll or 0, info.SizeOfImage, None, 0)
 
 
+def read_remote(proc, addr, size):
+    buf = ctypes.create_string_buffer(size)
+    got = ctypes.c_size_t()
+    if not k32.ReadProcessMemory(proc, ctypes.c_void_p(addr), buf, size, ctypes.byref(got)) or got.value != size:
+        return None
+    return buf.raw
+
+
+def export_symbols(proc):
+    """Sorted (address, end of module, 'module!name') of every loaded module's exports, read from the
+    process. dbghelp often names nothing in system DLLs without their PDBs (ntdll's wait functions
+    then showed up as bare addresses and counted as busy)."""
+    out = []
+    mods = (wt.HMODULE * 1024)()
+    needed = wt.DWORD()
+    for _ in range(5):  # fails now and then (ERROR_PARTIAL_COPY) while the game loads a DLL
+        if psapi.EnumProcessModules(proc, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
+            break
+        needed.value = 0
+        time.sleep(0.05)
+    for i in range(1, needed.value // ctypes.sizeof(wt.HMODULE)):  # the exe has its PDB
+        info = MODULEINFO()
+        psapi.GetModuleInformation(proc, mods[i], ctypes.byref(info), ctypes.sizeof(info))
+        base, size = info.lpBaseOfDll or 0, info.SizeOfImage
+        mod = os.path.basename(module_path(proc, mods[i]).decode(errors='replace'))
+        head = read_remote(proc, base, 0x400)
+        if not head or head[:2] != b'MZ':
+            continue
+        nt = int.from_bytes(head[0x3C:0x40], 'little')
+        if nt + 0x90 > len(head) or head[nt:nt + 4] != b'PE\0\0':
+            continue
+        exp_rva = int.from_bytes(head[nt + 0x88:nt + 0x8C], 'little')  # PE32+ export directory
+        d = read_remote(proc, base + exp_rva, 40) if exp_rva else None
+        if not d:
+            continue
+        nfun, nnames, afun, anames, aord = (int.from_bytes(d[k:k + 4], 'little') for k in range(20, 40, 4))
+        funs = read_remote(proc, base + afun, 4 * nfun)
+        names = read_remote(proc, base + anames, 4 * nnames)
+        ords = read_remote(proc, base + aord, 2 * nnames)
+        if not funs or not names or not ords:
+            continue
+        for k in range(nnames):
+            o = int.from_bytes(ords[2 * k:2 * k + 2], 'little')
+            raw = read_remote(proc, base + int.from_bytes(names[4 * k:4 * k + 4], 'little'), 64) or b''
+            fn = raw.split(b'\0', 1)[0].decode(errors='replace')
+            out.append((base + int.from_bytes(funs[4 * o:4 * o + 4], 'little'), base + size, mod + '!' + fn))
+    out.sort()
+    return out
+
+
 def thread_ids(pid):
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
     entry = THREADENTRY32()
@@ -186,6 +237,8 @@ def main():
             time.sleep(args.interval_ms / 1000)
 
         load_symbols(proc)
+        exports = export_symbols(proc)
+        export_addrs = [e[0] for e in exports]
         cache = {}
 
         def name(addr):
@@ -198,17 +251,22 @@ def main():
             if dbghelp.SymFromAddr(proc, addr, ctypes.byref(disp), ctypes.byref(sym)):
                 cache[addr] = sym.Name.decode(errors='replace')
             else:
-                cache[addr] = '0x%x' % addr
+                k = bisect.bisect_right(export_addrs, addr) - 1
+                if k >= 0 and addr < exports[k][1] and addr - exports[k][0] < 0x10000:
+                    cache[addr] = exports[k][2]
+                else:
+                    cache[addr] = '0x%x' % addr
             return cache[addr]
 
-        print(f'{rounds} sampling rounds over {args.seconds:.0f} s, {len(handles)} threads')
+        print(f'{rounds} sampling rounds over {args.seconds:.0f} s, {len(handles)} threads, '
+              f'{len(exports)} DLL exports for names without a PDB')
         busy = sorted(samples.items(), key=lambda kv: -sum(kv[1].values()))
         for tid, counter in busy:
             by_fn = collections.Counter()
             for addr, n in counter.items():
                 by_fn[name(addr)] += n
             total = sum(by_fn.values())
-            idle = sum(n for f, n in by_fn.items() if 'Wait' in f or 'Sleep' in f or 'NtDelay' in f or 'ZwWait' in f)
+            idle = sum(n for f, n in by_fn.items() if 'Wait' in f or 'Sleep' in f or 'DelayExecution' in f)
             if total - idle < total * 0.05:
                 continue  # mostly waiting
             print(f'\n== thread {tid}: {total} samples, {100 * (total - idle) / total:.0f}% not waiting')
