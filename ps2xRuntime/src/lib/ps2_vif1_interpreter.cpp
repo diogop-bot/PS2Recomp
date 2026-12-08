@@ -1015,6 +1015,14 @@ uint32_t processGifChainInline(PS2Memory &memory, uint32_t tadr)
         }
         if (end)
             break;
+        if (tags == 4095)
+        {
+            // Guard against a looping chain; a real upload list is far shorter. Say so rather than
+            // dropping the rest silently (the VIF1 chain walker's old 4096-tag cap cost TIF its kits).
+            static std::atomic<int> capped{0};
+            if (capped.fetch_add(1) < 3)
+                std::fprintf(stderr, "[vif1:irq] GIF chain at 0x%X longer than 4096 tags, rest dropped%c", tadr, 10);
+        }
     }
     if (buf.size() >= 16u)
         memory.submitGifPacket(GifPathId::Path3, buf.data(), static_cast<uint32_t>(buf.size()), true);

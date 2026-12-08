@@ -1844,7 +1844,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // PS2X_DMA_MAX_TAGS=<n>: tags walked per chain kick (default 65536, a guard
+                    // against a looping chain; see the note after the loop).
+                    static const int kMaxChainTags = []
+                    {
+                        const char *e = std::getenv("PS2X_DMA_MAX_TAGS");
+                        const long v = e && *e ? std::strtol(e, nullptr, 0) : 0L;
+                        return v > 0 ? static_cast<int>(v) : 65536;
+                    }();
                     std::vector<uint8_t> chainBuf = (m_gsWorker ? m_gsWorker->pool.take(0u) : std::vector<uint8_t>{});
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -2021,6 +2028,19 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             endChain = true;
                         if (endChain)
                             break;
+                    }
+                    // Chains of more than 4096 tags are normal (This Is Football's match frame,
+                    // 22 skinned players with ~6 tags per mesh CALL). The cap used to be 4096 and
+                    // the rest of the chain was dropped without a word: the last-drawn team lost
+                    // its kits and the HUD was never drawn. The cap is only a guard against a
+                    // looping chain now.
+                    if (tagsProcessed > 4096 || tagsProcessed >= kMaxChainTags)
+                    {
+                        static std::atomic<int> longChains{0};
+                        const int n = longChains.fetch_add(1);
+                        if (n < 3 || tagsProcessed >= kMaxChainTags)
+                            std::fprintf(stderr, "[dma] ch 0x%X chain of %d tags%s%c", channelBase, tagsProcessed,
+                                         tagsProcessed >= kMaxChainTags ? " (cap reached, rest dropped)" : "", 10);
                     }
 
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
