@@ -5,6 +5,7 @@
 #include "runtime/ps2_host_hooks.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -33,22 +34,35 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    // PS2X_VBLANK_HZ=N runs the emulated vblank at N Hz (default 60). A game that paces its frames
-    // by vblanks (waiting for two per frame, say) then runs at a higher frame rate with even frame
-    // times; anything the game times by counting vblanks speeds up with it.
-    uint32_t vblankPeriodMicroseconds() noexcept
+    // The emulated vblank follows the video mode the game sets with SetGsCrt: 50 Hz for PAL, 60 Hz
+    // for NTSC (60 until the game sets one). A game paces its logic by vblanks, so a PAL game at
+    // 60 Hz runs 20% fast.
+    // PS2X_VBLANK_HZ=N forces N Hz whatever the mode. A game that paces its frames by vblanks then
+    // runs at a higher frame rate with even frame times; anything it times by counting vblanks speeds
+    // up with it.
+    uint32_t vblankEnvHz() noexcept
     {
-        static const uint32_t micros = []
+        static const uint32_t hz = []
         {
             const char *env = std::getenv("PS2X_VBLANK_HZ");
             if (!env || !*env)
-                return 16667u;
-            const long hz = std::clamp<long>(std::strtol(env, nullptr, 10), 30, 1000);
-            return static_cast<uint32_t>(1000000L / hz);
+                return 0u;
+            return static_cast<uint32_t>(std::clamp<long>(std::strtol(env, nullptr, 10), 30, 1000));
         }();
-        return micros;
+        return hz;
     }
-    const auto kVBlankPeriod = std::chrono::microseconds(vblankPeriodMicroseconds());
+    std::atomic<uint32_t> g_videoModeHz{60u};
+
+    uint32_t vblankPeriodMicroseconds() noexcept
+    {
+        const uint32_t env = vblankEnvHz();
+        const uint32_t hz = env != 0u ? env : g_videoModeHz.load(std::memory_order_relaxed);
+        return hz == 60u ? 16667u : (1000000u + hz / 2u) / hz;
+    }
+    std::chrono::microseconds vblankPeriod() noexcept
+    {
+        return std::chrono::microseconds(vblankPeriodMicroseconds());
+    }
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -67,7 +81,10 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    const uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(vblankPeriodMicroseconds());
+    uint64_t vblankPeriodCycles() noexcept
+    {
+        return microsecondsToEeCycles(vblankPeriodMicroseconds());
+    }
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -164,8 +181,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    scheduleEvent(m_eeCycle + vblankPeriodCycles(),
+                  std::chrono::steady_clock::now() + vblankPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -1789,6 +1806,19 @@ void EeScheduler::applyPendingPreemption()
     m_timeSliceExpired = false;
 }
 
+void EeScheduler::setVideoModeRate(uint32_t hz)
+{
+    if (hz == 0u)
+        return;
+    const uint32_t old = g_videoModeHz.exchange(hz, std::memory_order_relaxed);
+    if (old != hz)
+    {
+        const uint32_t env = vblankEnvHz();
+        std::fprintf(stderr, "[vblank] video mode %u Hz%s%c", hz,
+                     env != 0u ? " (PS2X_VBLANK_HZ keeps the vblank at its value)" : "", 10);
+    }
+}
+
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
@@ -1921,15 +1951,15 @@ void EeScheduler::processDueDeadlines()
                 // vblank rate right after one slow frame, but drop a longer backlog.
                 auto hostBase = scheduled.hostDeadline;
                 const auto firedAt = std::chrono::steady_clock::now();
-                if (firedAt - hostBase > 4 * kVBlankPeriod)
+                if (firedAt - hostBase > 4 * vblankPeriod())
                 {
                     hostBase = firedAt;
                 }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
+                              hostBase + vblankPeriod(),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

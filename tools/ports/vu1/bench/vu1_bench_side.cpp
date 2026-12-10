@@ -81,6 +81,7 @@ namespace
         c.macCount = 0u;
         c.clipCount = 0u;
         c.workingClip = r.clip;
+        c.r = 0x3F800000u; // the record has no R; no benchmarked program uses it
     }
 }
 

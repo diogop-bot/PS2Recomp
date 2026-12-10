@@ -25,11 +25,13 @@ namespace ps2_syscalls
             {
                 gs.smode1 = 0x0000000740836504ull;
                 gs.syncv = 0x00A9000502101401ull;
+                EeScheduler::setVideoModeRate(50u);
             }
             else if (videoMode == 2) // NTSC
             {
                 gs.smode1 = 0x0000000740834504ull;
                 gs.syncv = 0x00C7800601A01801ull;
+                EeScheduler::setVideoModeRate(60u);
             }
 
             // Keep CRT1 enabled after the BIOS syscall selects a display mode.

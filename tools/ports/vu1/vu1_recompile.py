@@ -185,7 +185,7 @@ def upper_code(up):
 
     yzx = '_mm_shuffle_ps(%s, %s, _MM_SHUFFLE(3, 0, 2, 1))' % (vs, vs)
     zxy = '_mm_shuffle_ps(%s, %s, _MM_SHUFFLE(3, 1, 0, 2))' % (vt, vt)
-    cross = '_mm_blend_ps(%s, _mm_setzero_ps(), 8)'
+    cross = 'blendLanes<8>(%s, _mm_setzero_ps())'
 
     if op <= 0x2F:
         b = op & 3
@@ -346,6 +346,14 @@ def lower_usage(lo):
     elif sp == 0x3F:
         u.pipeline, u.latency = 'lsu', 1
         u.read_vi(vis); u.read_vi(vit)
+    elif sp in (0x40, 0x41):
+        # RNEXT, RGET: like MFIR, a vf write from the R register.
+        u.pipeline, u.latency = 'fmac', 4
+        u.write_vf(vft, dest)
+    elif sp in (0x42, 0x43):
+        # RINIT, RXOR: like MTIR, a vf lane read; they write only R.
+        u.pipeline, u.latency = 'ialu', 1
+        u.read_vf(vfs, LANE[fsf])
     elif sp in (0x68, 0x69):
         u.pipeline, u.latency = 'ialu', 1
         u.write_vi(vit)
@@ -484,6 +492,16 @@ def lower_code(lo, pc):
                 set_vi(vit, 'ilw(mem, dataAddr(vi[%d]), %d)' % (vis, comp))
             elif sp == 0x3F:
                 lines.append('isw(mem, dataAddr(vi[%d]), vi[%d], %du);' % (vis, vit, dest))
+            elif sp in (0x40, 0x41):
+                # As the interpreter (ps2_vu1_lower.cpp): RNEXT steps the generator first.
+                if sp == 0x40:
+                    lines.append('s.R = (((s.R << 1) ^ ((s.R >> 4) & 1u) ^ ((s.R >> 22) & 1u)) & 0x007FFFFFu) | 0x3F800000u;')
+                lines.append('const __m128 Lv = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(s.R)));')
+                vf_result = (vft, dest)
+            elif sp == 0x42:
+                lines.append('s.R = 0x3F800000u | (laneBits(vf[%d], %d) & 0x007FFFFFu);' % (vfs, fsf))
+            elif sp == 0x43:
+                lines.append('s.R = 0x3F800000u | ((s.R ^ laneBits(vf[%d], %d)) & 0x007FFFFFu);' % (vfs, fsf))
             elif sp == 0x68:
                 set_vi(vit, 'c.top & 0x3FFu')
             elif sp == 0x69:
@@ -611,15 +629,15 @@ def pair_code(pairs, k, pc):
 
     upper_reg = utarget[1] if utarget and utarget[0] == 'vf' else 0
     if utarget and utarget[0] == 'vf' and upper_reg and udest:
-        out.append('vf[%d] = %s;' % (upper_reg, 'U' if udest == 0xF else '_mm_blend_ps(vf[%d], U, %d)' % (upper_reg, blend_imm(udest))))
+        out.append('vf[%d] = %s;' % (upper_reg, 'U' if udest == 0xF else 'blendLanes<%d>(vf[%d], U)' % (blend_imm(udest), upper_reg)))
     elif utarget and utarget[0] == 'acc' and udest:
-        out.append('acc = %s;' % ('U' if udest == 0xF else '_mm_blend_ps(acc, U, %d)' % blend_imm(udest)))
+        out.append('acc = %s;' % ('U' if udest == 0xF else 'blendLanes<%d>(acc, U)' % blend_imm(udest)))
     if uflags and udest and k not in DEAD_MAC:
         out.append('pushMac(c, U, %du, cycle);' % udest)
     lower_suppressed = lvf is not None and upper_reg and lvf[0] == upper_reg and udest
     if lvf is not None and lvf[0] and lvf[1] and not lower_suppressed:
         reg, dest = lvf
-        out.append('vf[%d] = %s;' % (reg, 'Lv' if dest == 0xF else '_mm_blend_ps(vf[%d], Lv, %d)' % (reg, blend_imm(dest))))
+        out.append('vf[%d] = %s;' % (reg, 'Lv' if dest == 0xF else 'blendLanes<%d>(vf[%d], Lv)' % (blend_imm(dest), reg)))
     if ibit:
         out.append('{ uint32_t bits = 0x%08Xu; float f; std::memcpy(&f, &bits, 4); I = nrmf(f); }' % lo)
 
@@ -998,6 +1016,7 @@ def st_struct():
             '    __m128 acc;',
             '    int32_t vi[16];',
             '    float I;',
+            '    uint32_t R;',
             '    QPipe qp;',
             '    uint32_t cycle, xgkickDone;',
             '    uint32_t vfReady[32][4], viReady[16], accReady[4];',
@@ -1172,6 +1191,7 @@ def run_prologue(always_dt):
             '    s.acc = c.acc;',
             '    for (int r = 0; r < 16; ++r) s.vi[r] = c.vi[r];',
             '    s.I = c.i;',
+            '    s.R = c.r;',
             '    s.qp = QPipe{c.q, 0.0f, 0u, false};',
             '    s.cycle = 0u;',
             '    s.xgkickDone = 0u;',
@@ -1190,6 +1210,7 @@ RUN_EPILOGUE = ['    for (int r = 1; r < 32; ++r) c.vf[r] = s.vf[r];',
                 '    c.acc = s.acc;',
                 '    for (int r = 1; r < 16; ++r) c.vi[r] = s.vi[r];',
                 '    c.i = s.I;',
+                '    c.r = s.R;',
                 '    c.q = s.qp.pending ? s.qp.value : s.qp.q;',
                 '    c.cycles = umax(s.cycle, s.xgkickDone);',
                 '    if (c.macCount) c.mac = macOf(c.macRing[(c.macCount - 1u) & 7u]);',

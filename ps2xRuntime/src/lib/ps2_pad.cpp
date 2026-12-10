@@ -23,9 +23,24 @@ namespace
     constexpr uint16_t PAD_L1 = 0x0400u;
     constexpr uint16_t PAD_R2 = 0x0200u;
     constexpr uint16_t PAD_L2 = 0x0100u;
+
+    // The gamepad for a pad port: port 0 takes the first connected gamepad, port 1 the second.
+    // -1 when there is none, so one controller never drives both ports.
+    int gamepadForPort(int port)
+    {
+        int seen = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!IsGamepadAvailable(i))
+                continue;
+            if (seen++ == port)
+                return i;
+        }
+        return -1;
+    }
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
@@ -38,8 +53,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
     uint16_t btns = 0xFFFFu;
-    constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
+    const int kGamepad = gamepadForPort(port);
+    const bool useGamepad = kGamepad >= 0;
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
@@ -88,8 +103,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[5] = static_cast<uint8_t>(128 + ry * 127);
     }
 
-    // The keyboard always works, also while a gamepad is connected (a sleeping wireless pad
-    // would otherwise make it ignore every key).
+    // The keyboard drives port 0 and always works, also while a gamepad is connected (a sleeping
+    // wireless pad would otherwise make it ignore every key). Port 1 without a second gamepad
+    // reads as a connected pad with nothing pressed.
+    if (port == 0)
     {
         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
             clearBit(PAD_UP);

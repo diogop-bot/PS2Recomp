@@ -288,7 +288,8 @@ namespace ps2_stubs
             bool useOverride = false;
             {
                 std::lock_guard<std::mutex> lock(g_padOverrideMutex);
-                if (g_padOverrideEnabled)
+                // The override (debug panel, scripted input) is the first player's pad.
+                if (g_padOverrideEnabled && port == 0)
                 {
                     state = g_padOverrideState;
                     useOverride = true;
@@ -308,7 +309,7 @@ namespace ps2_stubs
                     state.ly = backendData[7];
                     usedBackend = true;
                 }
-                else
+                else if (port == 0)
                 {
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);

@@ -5,6 +5,18 @@ namespace ps2_stubs
 {
     namespace
     {
+        // The [MC] lines print on every memory card poll (a game in its front end polls every
+        // frame), and a console window makes each line slow: PS2X_MC_TRACE=1 turns them on.
+        bool mcTraceOn()
+        {
+            static const bool on = []
+            {
+                const char *env = std::getenv("PS2X_MC_TRACE");
+                return env && *env && *env != '0';
+            }();
+            return on;
+        }
+
         constexpr int32_t kMcCmdGetInfo = 0x01;
         constexpr int32_t kMcCmdOpen = 0x02;
         constexpr int32_t kMcCmdClose = 0x03;
@@ -555,7 +567,8 @@ namespace ps2_stubs
             setMcCommandResultLocked(kMcCmdChdir, result);
         }
 
-        RUNTIME_LOG("[MC] Chdir port=" << port << " '" << requestedDir
+        if (mcTraceOn())
+            RUNTIME_LOG("[MC] Chdir port=" << port << " '" << requestedDir
                                        << "' -> result=" << result << " cwd='" << currentDir << "'");
         writeMcCString(rdram, currentDirAddr, currentDir);
         setReturnS32(ctx, 0);
@@ -859,7 +872,8 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdGetDir, result);
         }
-        RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath << "' flags=" << flags
+        if (mcTraceOn())
+            RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath << "' flags=" << flags
                                         << " maxent=" << maxEntries << " -> result=" << result);
         setReturnS32(ctx, 0);
     }
@@ -922,7 +936,8 @@ namespace ps2_stubs
             }
         }
 
-        RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
+        if (mcTraceOn())
+            RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
                                          << " free=" << freeBlocks << " format=" << format
                                          << " result=" << result);
         setReturnS32(ctx, 0);
@@ -1230,7 +1245,8 @@ namespace ps2_stubs
             return;
         }
 
-        RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+        if (mcTraceOn())
+            RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
 
         if (cmdPtr != 0u)
         {

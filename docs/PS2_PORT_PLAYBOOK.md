@@ -485,3 +485,35 @@ Port-side additions to MC's bridge:
 
 Use the PCSX2 GS early in a new port: it separates "our GS is wrong" from "the data is wrong"
 for free.
+
+### TIF, first real play session (2026-12-09)
+
+The user's first match with a controller found five problems. What each one was, and what the
+fork does now:
+
+| Problem | Cause | Fix (where) |
+|---|---|---|
+| One controller moved both teams | `PSPadBackend::readState` ignored the port: both ports read gamepad 0 (and the keyboard) | port 0 = first connected gamepad + keyboard, port 1 = second gamepad, else a connected pad with nothing pressed; the debug-panel override goes to port 0 only (`ps2_pad.cpp`, `Pad.cpp`) |
+| Game ran at 60 Hz pacing on a PAL game | the vblank period was fixed | `SetGsCrt` sets 50 Hz (PAL) or 60 Hz (NTSC); `PS2X_VBLANK_HZ` overrides (`EeScheduler`, `System.cpp`) |
+| Console flooded in the front end | `[MC] Sync/GetInfo/GetDir/Chdir` on every memory-card poll, slow in a console window | behind `PS2X_MC_TRACE=1` (`MemoryCard.cpp`) |
+| VU0 compiled code silently not running | the game's main VU0 image used `RNEXT`; `vu1_recompile.py` rejected the image, so everything went to the interpreter (no error, only speed) | `RNEXT/RGET/RINIT/RXOR` with the R register in `Ctx::r` and region state. Check a port's generator output for skipped images after every regeneration |
+| One VU1 piece wrong in verify mode (vf3 lanes z/w) | **MSVC 14.41 bug** at `/O2 /arch:AVX2`: two chained immediate blends, `blend(blend(v, U, 7), U, 4)`, are merged into one `vblendps` with mask 11 instead of 7 | the generator emits `blendLanes<M>()` (`ps2x_vu1_gen.h`), a blend with a constant mask register, which MSVC leaves alone. Regenerate the VU code of every port built with MSVC + AVX2 |
+| (found while checking the above) | **second MSVC 14.41 bug** at `/O2 /arch:AVX2`: plain scalar code like `for (l < 4) if (m >> l & 1) v[l] = u[l];` on a small local array becomes a register merge plus a masked store, with the `memcpy` that filled the array folded away: the unmasked lanes keep uninitialized stack. `/arch:AVX`, `/O1` and the default arch are correct; `/Qvec-` does not help | build game code with `/arch:AVX`, and give `/arch:AVX2` only to the VU sources (per-file `COMPILE_OPTIONS`), which are checked by verify mode. TIF's full rebuild took about 41 minutes |
+| `pzSlow` 11.7% of the EE thread | scalar per-lane loop for product-sum edge cases | AVX path (`#if defined(__AVX__)`), equal to the scalar loop on 20M random and edge cases |
+| No sound | the SPU2 bridge existed only in Midnight Club | copied MC's `mc_spu2_bridge.cpp` (PCSX2 SPU2 in `mc_gs.dll`, Cubeb output, IOP on wall time): see section 7 |
+| Low resolution | defaults were 1x | port defaults: 4x internal resolution, FXAA, 16x anisotropic, stretch to the window, borderless fullscreen with F11 (not Alt+Enter: Enter is the pad's Start) |
+| Alt+Tab left the game over every window | raylib 5.5's `ToggleBorderlessWindowed()` also sets `GLFW_FLOATING` (always on top) | call `ClearWindowState(FLAG_WINDOW_TOPMOST)` after each switch to borderless |
+
+Methods worth reusing:
+- **Replay a VU1 mismatch offline.** Verify mode dumps the input of the first mismatched runs
+  (state, data before, interpreter's and compiled code's data after). A 60-line harness that
+  includes the generated pieces file, stubs `xgkick`, loads that state and runs `runLayout`
+  reproduces the bug in a second. Building it at `/O2` and `/Od` separates compiler bugs from
+  generator bugs.
+- **Measure stalls per second, not per 5 s.** A 5-second frame-wait average hides a one-second
+  hitch. TIF's counter now takes a period (`TIF_COUNT_MS=1000`).
+- **A slow screen is not always a bug.** TIF's loading screen runs at a steady 25 fps while the
+  EE thread is half idle: it draws every other vblank by design.
+- **A pass in verify mode only covers code that ran.** The bad VU1 piece was reached only after
+  an earlier fix (longer DMA chains) let more of the frame through. Re-run verify after any fix
+  that changes what the game draws.

@@ -73,6 +73,10 @@ namespace ps2x::vu1gen
         // stopped says which bit stopped the last run (0: it ended at an E bit or a jump out).
         uint32_t haltEnable;
         uint32_t stopped;
+
+        // The R register (RNEXT/RGET/RINIT/RXOR): the bits of a float in [1, 2), 0x3F800000 |
+        // 23-bit mantissa. Set it before a run; a run leaves the new value.
+        uint32_t r;
     };
 
     // Runs the program from startPc (a byte address in micro memory). Returns false, without
@@ -131,6 +135,17 @@ namespace ps2x::vu1gen
         return _mm_shuffle_ps(v, v, _MM_SHUFFLE(L, L, L, L));
     }
 
+    // Lanes of b where bit k of M is set (bit 0 = x), the rest from a: a dest-masked write.
+    // Not _mm_blend_ps: MSVC 14.41 (/O2 /arch:AVX2) merges two chained immediate blends into one
+    // vblendps with a wrong mask (blend(blend(v, U, 7), U, 4) became mask 11, so ADDw.xyz then
+    // ADDw.z wrote xyw). A blend with a constant mask register is not merged.
+    template <int M>
+    PS2X_VU1_INLINE __m128 blendLanes(__m128 a, __m128 b)
+    {
+        const __m128i mask = _mm_set_epi32((M & 8) ? -1 : 0, (M & 4) ? -1 : 0, (M & 2) ? -1 : 0, (M & 1) ? -1 : 0);
+        return _mm_blendv_ps(a, b, _mm_castsi128_ps(mask));
+    }
+
     PS2X_VU1_INLINE float nrmf(float f)
     {
         uint32_t bits;
@@ -161,6 +176,27 @@ namespace ps2x::vu1gen
 #endif
     inline __m128 pzSlow(__m128 r, __m128 acc, __m128 a, __m128 b, int lanes, bool subtract)
     {
+#if defined(__AVX__)
+        // All four lanes at once, in double as the loop below (same constants, same MXCSR mode).
+        const __m256d x = _mm256_cvtps_pd(NF(a));
+        const __m256d y = _mm256_cvtps_pd(NF(b));
+        const __m256d sum = _mm256_cvtps_pd(NF(acc));
+        const __m256d product = _mm256_mul_pd(x, y); // exact
+        const __m256d exact = subtract ? _mm256_sub_pd(sum, product) : _mm256_add_pd(sum, product);
+        const __m256d magnitude = _mm256_andnot_pd(_mm256_set1_pd(-0.0), exact);
+        const int tiny = _mm256_movemask_pd(_mm256_cmp_pd(magnitude, _mm256_set1_pd(1.17549435e-38), _CMP_LT_OQ)) & lanes;
+        const int huge = _mm256_movemask_pd(_mm256_cmp_pd(magnitude, _mm256_set1_pd(3.40282347e+38), _CMP_GT_OQ)) & lanes;
+        if ((tiny | huge) == 0)
+            return r;
+        const __m128i bit = _mm_setr_epi32(1, 2, 4, 8);
+        const auto laneMask = [&bit](int m)
+        { return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(m), bit), bit); };
+        const __m128i sign = _mm_and_si128(laneMask(_mm256_movemask_pd(exact)), _mm_set1_epi32(static_cast<int>(0x80000000u)));
+        __m128i out = _mm_castps_si128(r);
+        out = _mm_blendv_epi8(out, sign, laneMask(tiny));
+        out = _mm_blendv_epi8(out, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF)), laneMask(huge));
+        return _mm_castsi128_ps(out);
+#else
         alignas(16) float rv[4], av[4], xv[4], yv[4];
         _mm_store_ps(rv, r);
         _mm_store_ps(av, NF(acc));
@@ -183,6 +219,7 @@ namespace ps2x::vu1gen
             }
         }
         return _mm_load_ps(rv);
+#endif
     }
 
     template <bool Subtract>

@@ -269,6 +269,10 @@ public:
     static constexpr uint64_t kDefaultTimeSliceCycles = 65536ull;
 
     explicit EeScheduler(PS2Runtime &runtime);
+
+    // The vblank rate for the video mode the game set (SetGsCrt: 50 for PAL, 60 for NTSC). Takes
+    // effect from the next vblank; PS2X_VBLANK_HZ overrides it.
+    static void setVideoModeRate(uint32_t hz);
     ~EeScheduler();
 
     EeScheduler(const EeScheduler &) = delete;
